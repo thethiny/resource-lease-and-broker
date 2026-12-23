@@ -1,0 +1,75 @@
+# Builds both programs on Windows, runs the core tests, and keeps the programs as a download.
+# The integration suite isn't run here: its checks have timings of seconds, which a shared CI runner can't promise.
+# A pushed tag v* also publishes a GitHub release: AgentResourceBroker-windows-x64.zip (the skill's install script
+# downloads that exact name from releases/latest), both programs on their own and SHA256SUMS.txt (the broker's
+# updater downloads those and checks them against it). The tag's version is built in; other builds are 0.0.0.
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then echo "BROKER_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"; else echo "BROKER_VERSION=0.0.0" >> "$GITHUB_ENV"; fi
+
+      - name: Configure
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBROKER_VERSION="$env:BROKER_VERSION"
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Core tests
+        run: build\Release\CoreTests.exe
+
+      - name: Keep the programs
+        uses: actions/upload-artifact@v4
+        with:
+          name: AgentResourceBroker
+          path: |
+            build/Release/AgentResourceBroker.exe
+            build/Release/AgentLease.exe
+            README.md
+            docs/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: AgentResourceBroker
+          path: package
+
+      - name: Zip & checksums
+        shell: bash
+        run: |
+          mv package/build/Release/*.exe package/
+          rm -r package/build
+          cp package/AgentResourceBroker.exe package/AgentLease.exe .
+          (cd package && 7z a -tzip ../AgentResourceBroker-windows-x64.zip .)
+          sha256sum AgentResourceBroker.exe AgentLease.exe AgentResourceBroker-windows-x64.zip > SHA256SUMS.txt
+
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Only a plain version (v1.2 / v1.2.3) becomes the latest release that brokers update to; any other tag
+        # (v1.3.0-rc1) is published as a pre-release, which GitHub's releases/latest leaves out.
+        run: |
+          kind=""
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || kind="--prerelease"
+          gh release create "$GITHUB_REF_NAME" AgentResourceBroker-windows-x64.zip AgentResourceBroker.exe AgentLease.exe SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes $kind
