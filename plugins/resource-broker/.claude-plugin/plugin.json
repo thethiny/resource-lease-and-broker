@@ -1,0 +1,21 @@
+{
+  "name": "resource-broker",
+  "displayName": "Resource Broker",
+  "version": "1.0.0",
+  "description": "Lease RAM, CPU, GPU and VRAM from the Agent Resource Broker before heavy work on a shared Windows PC, so agents don't overload or crash it. Installs the broker if it's missing.",
+  "author": {
+    "name": "thethiny",
+    "url": "https://github.com/thethiny"
+  },
+  "homepage": "https://github.com/thethiny/resource-lease-and-broker",
+  "repository": "https://github.com/thethiny/resource-lease-and-broker",
+  "license": "MPL-2.0",
+  "keywords": [
+    "windows",
+    "resources",
+    "lease",
+    "ram",
+    "gpu",
+    "agents"
+  ]
+}

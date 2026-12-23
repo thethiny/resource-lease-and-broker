@@ -1,0 +1,13 @@
+{
+  "name": "resource-broker",
+  "description": "The Agent Resource Broker's agent plugin: lease PC resources before heavy work on a shared Windows PC.",
+  "owner": { "name": "thethiny", "url": "https://github.com/thethiny" },
+  "plugins": [
+    {
+      "name": "resource-broker",
+      "source": "./plugins/resource-broker",
+      "description": "Lease RAM, CPU, GPU and VRAM before heavy work on a shared Windows PC; installs the broker if it's missing.",
+      "category": "productivity"
+    }
+  ]
+}
