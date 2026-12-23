@@ -87,3 +87,23 @@ current user, starts it, and checks it answers. Open a new terminal afterwards s
   bypass the execution policy yourself. They can install by hand instead: download
   `AgentResourceBroker-windows-x64.zip` from the repository's latest release, unzip it, and run
   `AgentResourceBroker.exe` (it asks Install or Run portable).
+
+## Uninstalling
+
+Only when the user asks for it. Before running anything, ask whether to keep their settings (watch list, limits):
+uninstalling stops the broker, so no agent on this PC gets leases until it's installed again.
+
+```
+& "$env:LOCALAPPDATA\Programs\AgentResourceBroker\AgentResourceBroker.exe" --uninstall | Write-Output
+& "$env:LOCALAPPDATA\Programs\AgentResourceBroker\AgentResourceBroker.exe" --uninstall --remove-settings | Write-Output
+```
+
+(PowerShell; the pipe makes it wait and shows its answer. From bash, run the exe directly: bash waits and captures
+it too.) The first keeps the settings; add `--remove-settings` only if the user said to delete them. It asks the
+running broker to exit, takes the folder off the user's PATH and off Start with Windows, and removes the programs once the broker has exited.
+
+- It prints "uninstalled" on success; anything else is the reason it didn't (e.g. a broker started without a
+  window can't be asked to exit: tell the user to stop it first).
+- If an agent's `AgentLease` is still running, its file goes when that work ends (at the latest at the next
+  sign-in): say so.
+- The user can also do it themselves: right-click the tray icon, **Uninstall...**.
