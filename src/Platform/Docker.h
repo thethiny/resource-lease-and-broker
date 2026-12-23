@@ -28,6 +28,8 @@ private:
 	{
 		std::vector<std::string>	running;	// container IDs
 		bool						dirty = true;
+		bool						listed = false;	// Docker answered the last listing
+		uint64_t					marks = 0;	// times an event marked it dirty, so Read can tell one came in meanwhile
 	};
 
 	bool		Call(const std::string& method, const std::string& path, std::string& body, int& status);
@@ -42,4 +44,5 @@ private:
 	std::thread						listener;
 	HANDLE							stopEvent = nullptr;
 	std::atomic<bool>				listening{ false };
+	std::atomic<bool>				streaming{ false };	// Docker's event stream is connected: its lists are current
 };

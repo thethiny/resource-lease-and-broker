@@ -195,17 +195,27 @@ void Docker::List(const std::string& project, Stack& stack)
 	std::string filters = std::string("{\"label\":[\"") + kProjectLabel + "=" + project + "\"]}";
 	std::string body;
 	int status = 0;
-	stack.running.clear();
-	stack.dirty = false;
+	// A failed call (Docker slow, restarting or gone) keeps the last list but marks it unanswered, and stays dirty to
+	// ask again: an empty answer would end a running stack's lease at once; "unanswered" ends it only after a grace.
 	if (!Call("GET", "/containers/json?filters=" + UrlEncode(filters), body, status) || status != 200)
+	{
+		stack.listed = false;
 		return;
+	}
 	auto list = Json::Parse(body);
 	if (!list)
+	{
+		stack.listed = false;
 		return;
+	}
+	std::vector<std::string> running;
 	// A paused container (the owner's Suspend button) is still the stack's work.
 	for (const Json& container : list->Items())
 		if (container["State"].AsString() == "running" || container["State"].AsString() == "paused")
-			stack.running.push_back(container["Id"].AsString());
+			running.push_back(container["Id"].AsString());
+	stack.running.swap(running);
+	stack.dirty = false;
+	stack.listed = true;
 }
 
 int64_t Docker::MemoryOf(const std::string& id)
@@ -277,6 +287,18 @@ void Docker::Listen()
 				if (!SplitHead(data, status, chunked))
 					continue;
 				headDone = true;
+				// (Re)connected: events missed while the stream was down aren't sent again, so read every stack afresh.
+				{
+					std::lock_guard<std::mutex> guard(lock);
+					for (auto& entry : stacks)
+					{
+						entry.second.dirty = true;
+						entry.second.marks++;
+					}
+				}
+				streaming = true;	// after marking: a read in between must not trust a list from the outage
+				if (onChange)
+					onChange();
 			}
 			if (chunked)
 				decoder.Feed(data, lines);
@@ -298,6 +320,7 @@ void Docker::Listen()
 					if (it != stacks.end())
 					{
 						it->second.dirty = true;
+						it->second.marks++;
 						changed = true;
 					}
 				}
@@ -305,6 +328,19 @@ void Docker::Listen()
 					onChange();
 			}
 		}
+		// The stream dropped (Docker Desktop quit, often without sending the containers' ends): until it's back, nothing
+		// Docker said can be trusted, and every stack is read again then.
+		streaming = false;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			for (auto& entry : stacks)
+			{
+				entry.second.dirty = true;
+				entry.second.marks++;
+			}
+		}
+		if (onChange)
+			onChange();
 		if (WaitForSingleObject(stopEvent, 5000) == WAIT_OBJECT_0)
 			return;
 	}
@@ -312,19 +348,40 @@ void Docker::Listen()
 
 std::map<std::string, ComposeSample> Docker::Read()
 {
-	std::lock_guard<std::mutex> guard(lock);
+	// Docker's HTTP calls run outside the lock: Watch and Pause take it while the broker holds its own lock, and a slow
+	// Docker would otherwise hold up every request.
+	std::map<std::string, Stack> copy;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		copy = stacks;
+	}
 	std::map<std::string, ComposeSample> result;
-	for (auto& entry : stacks)
+	for (auto& entry : copy)
 	{
 		if (entry.second.dirty)
 			List(entry.first, entry.second);
 		ComposeSample& sample = result[entry.first];
 		sample.running = (int)entry.second.running.size();
-		if (stacks.size() > 1)
+		sample.known = entry.second.listed && streaming;
+		if (copy.size() > 1)
 		{
 			for (const std::string& id : entry.second.running)
 				sample.ram += MemoryOf(id);
 			sample.ramKnown = true;
+		}
+	}
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		for (auto& entry : copy)
+		{
+			auto it = stacks.find(entry.first);
+			if (it == stacks.end())
+				continue;	// no longer watched
+			it->second.running = entry.second.running;
+			it->second.listed = entry.second.listed;
+			// An event that came in meanwhile keeps it dirty, so it is read once more.
+			if (it->second.marks == entry.second.marks)
+				it->second.dirty = entry.second.dirty;
 		}
 	}
 	return result;
@@ -332,13 +389,12 @@ std::map<std::string, ComposeSample> Docker::Read()
 
 bool Docker::Pause(const std::string& project, bool pause)
 {
-	std::vector<std::string> ids;
-	{
-		std::lock_guard<std::mutex> guard(lock);
-		Stack stack;
-		List(project, stack);
-		ids = stack.running;
-	}
+	// Its own listing, outside the lock (called while the broker holds its lock).
+	Stack stack;
+	List(project, stack);
+	if (!stack.listed)
+		return false;	// Docker didn't answer: nothing was paused
+	std::vector<std::string> ids = stack.running;
 	bool ok = true;
 	for (const std::string& id : ids)
 	{

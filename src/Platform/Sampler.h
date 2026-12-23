@@ -21,5 +21,6 @@ private:
 	uint64_t						previousWall = 0;
 	uint64_t						previousIdle = 0, previousBusy = 0;
 	std::unique_ptr<Gpu>			gpu;
+	bool							detailPrimed = false;	// the GPU engine counter is a rate: its first read after a gap is no use
 	std::vector<unsigned char>		buffer;
 };

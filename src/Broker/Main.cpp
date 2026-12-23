@@ -1,5 +1,5 @@
 // AgentResourceBroker.exe: owns every lease and answers AgentLease over a named pipe.
-// For now a console program that opens its dialog as a normal window; the tray icon and start with Windows come last.
+// A Windows program (no console) living in the tray; output still goes to stdout when it's redirected (the tests).
 
 #include "Broker.h"
 #include "Dialog.h"
@@ -25,9 +25,10 @@ static std::wstring DataFolder()
 }
 
 static const char* const kUsage =
-	"usage: AgentResourceBroker [--pipe NAME] [--state FILE] [--config FILE] [--no-dialog] [--test]\n"
+	"usage: AgentResourceBroker [--pipe NAME] [--state FILE] [--config FILE] [--hidden] [--no-dialog] [--test]\n"
 	"  --state, --config  default to %%LOCALAPPDATA%%\\AgentResourceBroker\\state.json and config.json\n"
-	"  --no-dialog        run without the window (console only)\n"
+	"  --hidden           start in the tray with the window closed (how Start with Windows runs it)\n"
+	"  --no-dialog        run without the window or the tray icon\n"
 	"  --test             accept owner commands over the pipe (integration tests only)\n"
 	"  --screenshot DIR   test only: after 8 seconds save each dialog page as a PNG in DIR, then exit\n";
 
@@ -36,6 +37,7 @@ int wmain(int argc, wchar_t** argv)
 	Broker::Options options;
 	options.pipeName = PipeName();
 	bool dialog = true;
+	bool hidden = false;
 	std::wstring screenshots;
 	for (int i = 1; i < argc; i++)
 	{
@@ -51,6 +53,8 @@ int wmain(int argc, wchar_t** argv)
 			options.configPath = argv[++i];
 		else if (arg == L"--no-dialog")
 			dialog = false;
+		else if (arg == L"--hidden")
+			hidden = true;
 		else if (arg == L"--test")
 			options.test = true;
 		else if (arg == L"--screenshot" && i + 1 < argc)
@@ -88,6 +92,11 @@ int wmain(int argc, wchar_t** argv)
 	{
 		DWORD code = GetLastError();
 		printf(code == ERROR_ACCESS_DENIED ? "another broker is already running on %s\n" : "can't create %s\n", Utf8(options.pipeName).c_str());
+		// Started again by hand (no console to print to): bring the running one's window up, or say why not.
+		// (A second --hidden start, e.g. two autostart entries, stays quiet.)
+		if (dialog && !hidden && screenshots.empty() && !options.test && !(code == ERROR_ACCESS_DENIED && ShowRunningBroker()))
+			MessageBoxW(nullptr, code == ERROR_ACCESS_DENIED ? L"The broker is already running." : L"The broker couldn't open its pipe.",
+				L"Agent Resource Broker", MB_OK | MB_ICONINFORMATION);
 		return 1;
 	}
 
@@ -99,7 +108,7 @@ int wmain(int argc, wchar_t** argv)
 
 	std::thread window;
 	if (dialog)
-		window = std::thread([&] { RunDialog(broker, screenshots); });
+		window = std::thread([&] { RunDialog(broker, screenshots, hidden); });
 
 	for (;;)
 	{

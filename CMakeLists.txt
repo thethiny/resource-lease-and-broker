@@ -28,10 +28,12 @@ add_library(BrokerPlatform STATIC
 )
 target_link_libraries(BrokerPlatform PUBLIC BrokerCore)
 
-add_executable(AgentResourceBroker src/Broker/Main.cpp src/Broker/Broker.cpp src/Broker/Dialog.cpp)
+# A Windows program (no console window when it starts with Windows), entered at wmain.
+add_executable(AgentResourceBroker WIN32 src/Broker/Main.cpp src/Broker/Broker.cpp src/Broker/Dialog.cpp src/App.rc)
 target_link_libraries(AgentResourceBroker PRIVATE BrokerPlatform shell32 ole32 psapi comctl32 windowscodecs)
+target_link_options(AgentResourceBroker PRIVATE /ENTRY:wmainCRTStartup)
 
-add_executable(AgentLease src/Client/Main.cpp)
+add_executable(AgentLease src/Client/Main.cpp src/App.rc)
 target_link_libraries(AgentLease PRIVATE BrokerPlatform)
 
 add_executable(CoreTests tests/CoreTests.cpp)

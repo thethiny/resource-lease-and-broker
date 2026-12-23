@@ -25,6 +25,7 @@ struct ComposeSample
 	int			running = 0;		// running containers of the stack
 	int64_t		ram = 0;			// summed container memory, when ramKnown
 	bool		ramKnown = false;
+	bool		known = true;		// false while Docker doesn't answer or its event stream is down: running says nothing
 };
 
 struct MachineSample
@@ -37,7 +38,8 @@ struct MachineSample
 	int64_t		vramTotal = 0;
 	int64_t		vramUsed = 0;
 	double		gpuUsed = 0;		// percent, highest engine
-	bool		gpuDetail = false;	// per-process vram/gpu filled in
+	bool		gpuDetail = false;	// per-process vram/gpu and gpuUsed filled in
+	bool		gpuMeasurable = false;	// this PC has the GPU counters (else GPU % can't be known at all)
 
 	std::vector<ProcessSample>					processes;
 	std::map<int64_t, std::vector<ProcessKey>>	jobs;		// lease ID -> processes in its AgentLease run job

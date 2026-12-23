@@ -180,6 +180,7 @@ Sampler::~Sampler() = default;
 void Sampler::ReadGpu(MachineSample& sample, bool detail)
 {
 	sample.vramTotal = gpu->vramTotal;
+	sample.gpuMeasurable = gpu->detailQuery && gpu->engine;
 	if (gpu->baseQuery && PdhCollectQueryData(gpu->baseQuery) == ERROR_SUCCESS)
 	{
 		gpu->ReadArray(gpu->adapterMemory, PDH_FMT_LARGE, [&](const PDH_FMT_COUNTERVALUE_ITEM_W& item)
@@ -189,7 +190,15 @@ void Sampler::ReadGpu(MachineSample& sample, bool detail)
 		});
 	}
 	if (!detail || !gpu->detailQuery || PdhCollectQueryData(gpu->detailQuery) != ERROR_SUCCESS)
+	{
+		detailPrimed = false;
 		return;
+	}
+	if (!detailPrimed)
+	{
+		detailPrimed = true;
+		return;
+	}
 	sample.gpuDetail = true;
 
 	std::map<uint32_t, int64_t> vram;

@@ -14,8 +14,8 @@ ended, and what else is using the memory.
   (`<project>/<session>/<task>`). One name holds at most one lease.
 - **Tier**: small, medium or big, by what the task claims. Each tier keeps a different amount of RAM free after a grant
   (starting setting: 4, 6 and 8 GB). Any GPU or VRAM use, or a whole Docker stack, is big.
-- **Reserve**: what a lease holds from the moment it's granted: the larger of the agent's estimate and what past runs
-  of the same task used. While the work runs, the lease counts as the larger of its reserve and its real use, so two
+- **Reserve**: what a lease holds from the moment it's granted: the agent's estimate, raised for RAM and VRAM to what
+  past runs of the same task used. While the work runs, the lease counts as the larger of its reserve and its real use, so two
   leases granted seconds apart can't both pass before either has taken its memory.
 - **Game mode**: a program on the owner's watch list is running (or the owner switched it on). Leases that are heavy
   on what the game needs wait; small ones still go. It ends a little after the game closes.
@@ -70,7 +70,7 @@ tracked through the process tree below the agent's session.
 - **Notices for the owner:** orphaned leases, unresponsive agents, leases far past their stated time, and work using
   well over its claim. Nothing is ever stopped by the broker itself; the owner has Suspend, Resume and End buttons.
 - **The queue:** the owner's own requests first, then sessions, then helpers; within a rank the family served longest
-  ago, then first come. A newcomer doesn't pass an earlier waiter that is short of resources.
+  ago, then first come. A newcomer (or a raise) doesn't pass a waiter the queue serves before it that is short of what it asks for.
 
 ## The window
 
@@ -78,7 +78,10 @@ The broker shows a window with tabs: **Leases** (with the queue, and Release, Su
 **Notices**, **Watch list** (patterns with `*` and `?`, exceptions, what each game needs, and a live preview of the
 running programs a pattern catches), **Processes** (every program with its RAM, CPU, VRAM and owner; add one to the
 watch list from here), **Limits** (the tier lines and what stays free, per resource; family limits; expected
-programs) and **Log**. Closing the window stops the broker; leases are kept and picked up at the next start.
+programs) and **Log**. It lives in the tray: closing the window hides it; the tray menu opens it, turns **Start with Windows** on or off,
+and stops the broker (leases are kept and picked up at the next start). The tray icon's badge says how free the PC is:
+a green tick (free for agents), an amber hourglass (an agent is using it), a red X (not free for agents) or a red
+warning sign (not free for agents nor you); its tooltip says so, plus how many things wait for you.
 
 Settings live in `%LOCALAPPDATA%\AgentResourceBroker\config.json`, leases and history in `state.json` next to it.
 

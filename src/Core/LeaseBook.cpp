@@ -9,6 +9,9 @@
 // Limits
 constexpr int64_t kRepeatKeepSeconds	= 60 * 60;
 constexpr int64_t kTombstoneKeepSeconds	= 24 * 60 * 60;
+constexpr int64_t kGpuAskedKeepSeconds	= 60;		// keep measuring GPU % this long after a GPU request needed it
+constexpr int64_t kForMaxSeconds		= 7 * 24 * 60 * 60;	// --for beyond a week is a mistake (and overflows the clock math)
+constexpr double  kEstimateMax			= 1e15;		// no estimate is bigger than this (1 PB, 1e15 cores); keeps the formatting sane
 constexpr size_t  kTombstoneKeepCount	= 500;
 constexpr size_t  kLogKeepCount			= 200;
 constexpr size_t  kNoticeKeepCount		= 100;
@@ -16,6 +19,20 @@ constexpr size_t  kNameMaxLength		= 120;
 constexpr size_t  kCulpritLines			= 8;
 constexpr double  kHistoryWeight		= 0.3;		// each new run moves the average 30 % of the way
 constexpr double  kOverClaimFloor		= 64.0 * kMB;	// ignore over-claims smaller than this
+constexpr double  kGpuNoiseVram			= 256.0 * kMB;	// below these, a task that said no GPU isn't taken as using it
+constexpr double  kGpuNoisePercent		= 5;
+constexpr double  kVramLowFloor			= 512.0 * kMB;	// less VRAM free than this: the PC itself is low
+
+const char* AvailabilityText(Availability availability)
+{
+	switch (availability)
+	{
+	case Availability::Free:		return "free for agents";
+	case Availability::InUse:		return "an agent is using it";
+	case Availability::AgentsFull:	return "not free for agents";
+	default:						return "not free for agents nor you";
+	}
+}
 
 const char* ReplyStatusName(ReplyStatus status)
 {
@@ -196,9 +213,21 @@ bool LeaseBook::Transition(Lease& lease, LeaseState to, const std::string& reaso
 		if (lease.usesJob)
 			system.CloseJob(lease.id);
 		ended[lease.id] = { lease.name, now, reason };
+		bool stack = !lease.compose.empty();
 		leases.erase(lease.id);	// lease is dangling from here on
+		if (stack)
+			WatchStacks();	// a stack left running after its lease isn't followed any more
 	}
 	return true;
+}
+
+void LeaseBook::WatchStacks()
+{
+	std::set<std::string> projects;
+	for (const auto& entry : leases)
+		if (!entry.second.compose.empty())
+			projects.insert(entry.second.compose);
+	system.WatchCompose(projects);
 }
 
 Lease* LeaseBook::FindLive(int64_t id)
@@ -263,13 +292,7 @@ Lease& LeaseBook::CreateLease(const std::string& name, const AcquireRequest& req
 	Note("granted lease " + std::to_string(lease.id) + " " + lease.name + " " + Describe(lease) + (holder ? "" : " (holder not found)"));
 
 	if (!stored.compose.empty())
-	{
-		std::set<std::string> projects;
-		for (const auto& entry : leases)
-			if (!entry.second.compose.empty())
-				projects.insert(entry.second.compose);
-		system.WatchCompose(projects);
-	}
+		WatchStacks();
 	return stored;
 }
 
@@ -298,14 +321,26 @@ ResourceValues LeaseBook::ReserveFor(const std::string& name, const ResourceValu
 	if (it == history.end() || it->second.count == 0)
 		return reserve;
 	const HistoryEntry& entry = it->second;
-	for (int r = 0; r < kResourceCount; r++)
+	ResourceValues total = { (double)last.ramTotal, last.cpuCores, 100, (double)last.vramTotal };
+	// Memory only (RAM and VRAM: running out is what breaks the PC). CPU and GPU peaks are one busy moment: a build
+	// that once took 15 of 16 cores would make every later run of it impossible to grant, while sharing cores only
+	// slows things down. Those stay at the agent's estimate.
+	for (int r : { kRam, kVram })
 	{
 		// 1 or 2 runs: the highest peak; 3 or more: the average plus twice the spread.
 		double expected = entry.count < 3 ? entry.highest[r] : entry.mean[r] + 2 * entry.spread[r];
+		// History alone never asks for more than a big task could get with every lease ended (what programs outside any
+		// lease use stays): otherwise it would wait for good, e.g. VRAM the desktop always holds.
+		if (last.at != 0 && total[r] > 0)
+		{
+			double used = r == kRam ? (double)(last.ramTotal - last.ramAvailable) : (double)last.vramUsed;
+			for (const auto& lease : leases)
+				used -= lease.second.actual[r];
+			expected = std::min(expected, total[r] - config.limits[r].keepFree[kBig] - std::max(0.0, used));
+		}
 		if (expected > reserve[r])
 		{
-			// Only RAM and VRAM changes are worth a line; CPU and GPU peaks are noisy.
-			if ((r == kRam || r == kVram) && expected > reserve[r] * 1.05 + kMB)
+			if (expected > reserve[r] * 1.05 + kMB)
 				historyRaised = true;
 			reserve[r] = expected;
 		}
@@ -320,6 +355,10 @@ void LeaseBook::RecordHistory(const Lease& lease)
 	for (int r = 0; r < kResourceCount; r++)
 	{
 		double peak = lease.peak[r];
+		// GPU use is only measured while the GPU is watched (the dialog open, a GPU lease): a CPU task's few MB of VRAM
+		// seen then would make every later run of it a big GPU task.
+		if (lease.estimate[r] <= 0 && ((r == kVram && peak < kGpuNoiseVram) || (r == kGpu && peak < kGpuNoisePercent)))
+			peak = 0;
 		if (entry.count == 1)
 		{
 			entry.mean[r] = peak;
@@ -396,10 +435,21 @@ std::string LeaseBook::DescribeValues(const ResourceValues& values) const
 	return text;
 }
 
-std::optional<LeaseBook::Refusal> LeaseBook::Admit(const std::string& name, const ResourceValues& reserve, bool compose, const Lease* replacing)
+std::optional<LeaseBook::Refusal> LeaseBook::Admit(const std::string& name, const ResourceValues& reserve, bool compose, const Lease* replacing, bool brief)
 {
 	int tier = TierOf(reserve, compose);
 	std::string task = std::string(TierName(tier)) + " task" + TierWhy(reserve, compose);
+
+	// More than the PC could give even when idle: said first, before game mode or family limits, so it is never queued.
+	ResourceValues total = { (double)last.ramTotal, last.cpuCores, 100, (double)last.vramTotal };
+	for (int r = 0; r < kResourceCount && last.at != 0; r++)
+	{
+		double keep = config.limits[r].keepFree[tier];
+		if ((r == kRam || reserve[r] > 0) && total[r] > 0 && reserve[r] > total[r] - keep)
+			return Refusal{ Refusal::Never, task + ": needs " + FormatAmount(r, reserve[r]) + (r == kRam ? "" : std::string(" ") + ResourceName(r))
+				+ (keep > 0 ? " and " + FormatAmount(r, keep) + " must stay free" : std::string()) + ", but this PC has " + FormatAmount(r, total[r])
+				+ " in all: it can never be granted. Ask for less." };
+	}
 
 	// The owner first: leases heavy on what the running game needs wait.
 	if (game.Active())
@@ -422,14 +472,13 @@ std::optional<LeaseBook::Refusal> LeaseBook::Admit(const std::string& name, cons
 		}
 	}
 
-	// Family limits
-	if (!replacing)
+	// Family limits (a re-claim that raises a lease is checked as if that lease weren't held yet)
 	{
 		std::string family = FamilyOf(name);
 		int count = 0, big = 0;
 		for (const auto& entry : leases)
 		{
-			if (FamilyOf(entry.second.name) != family)
+			if (FamilyOf(entry.second.name) != family || &entry.second == replacing)
 				continue;
 			count++;
 			if (TierOf(entry.second.reserve, !entry.second.compose.empty()) == kBig)
@@ -442,8 +491,11 @@ std::optional<LeaseBook::Refusal> LeaseBook::Admit(const std::string& name, cons
 	}
 
 	// The budget: what is free now, minus what granted leases hold but don't use yet.
+	// No sample yet (just started, or the first listing failed): nothing can be judged, so nothing is granted. It
+	// doesn't hold anyone back, and a waiter is served by the first sample.
 	if (last.at == 0)
-		return std::nullopt;
+		return Refusal{ Refusal::Measuring, task + ": the PC is being measured; it's known within a few seconds: try again then"
+			+ std::string(replacing ? "." : ", or add --wait.") };
 	ResourceValues free =
 	{
 		(double)last.ramAvailable,
@@ -451,29 +503,76 @@ std::optional<LeaseBook::Refusal> LeaseBook::Admit(const std::string& name, cons
 		100 - last.gpuUsed,
 		(double)(last.vramTotal - last.vramUsed),
 	};
-	ResourceValues total = { (double)last.ramTotal, last.cpuCores, 100, (double)last.vramTotal };
+	ResourceValues freeWithoutLeases = free;	// what would be free if every lease ended: the rest is outside any lease
 	for (const auto& entry : leases)
 	{
 		if (&entry.second == replacing)
-			continue;
+			continue;	// its own use is already counted through `need` below
+		for (int r = 0; r < kResourceCount; r++)
+			freeWithoutLeases[r] += entry.second.actual[r];
 		for (int r = 0; r < kResourceCount; r++)
 			free[r] -= std::max(0.0, entry.second.reserve[r] - entry.second.actual[r]);
+	}
+	// Every shortage is collected, so a waiter is known to be short of all it needs (the queue holds back only those
+	// asking for the same). The first one found gives the reply its text.
+	uint32_t shortOf = 0;
+	uint32_t blocksOf = 0;		// shortages leases cause: only these hold back the requests behind it
+	bool onlyOutside = true;	// short even with every lease ended, for each shortage: waiting on programs outside leases
+	std::string text;
+	auto shortage = [&](uint32_t mask, bool outside, const std::string& why, int culpritsOf)
+	{
+		if (text.empty())
+		{
+			text = why;
+			std::string culprits = brief ? std::string() : Culprits(culpritsOf);
+			text += culprits.empty() ? "." : ":" + culprits;
+		}
+		shortOf |= mask;
+		if (!outside)
+			blocksOf |= mask;
+		onlyOutside = onlyOutside && outside;
+	};
+
+	// A GPU task starts only while little VRAM is in use (counting what other leases hold but don't use yet). A raise
+	// of a running lease is held to it only when it raises the GPU or VRAM, and its own use doesn't count.
+	bool startsGpu = reserve[kGpu] > 0 || reserve[kVram] > 0;
+	if (replacing)
+		startsGpu = reserve[kGpu] > replacing->reserve[kGpu] || reserve[kVram] > replacing->reserve[kVram];
+	if (startsGpu && total[kVram] > 0 && config.gpuStartVramUsed > 0)
+	{
+		double used = total[kVram] - free[kVram] - (replacing ? replacing->actual[kVram] : 0);
+		if (used > (double)config.gpuStartVramUsed)
+			shortage(GpuMask(), total[kVram] - freeWithoutLeases[kVram] > (double)config.gpuStartVramUsed,
+				task + ": " + FormatAmount(kVram, used) + " of VRAM is in use, and a GPU task starts only while at most "
+				+ FormatAmount(kVram, (double)config.gpuStartVramUsed) + " is", kVram);
 	}
 	for (int r = 0; r < kResourceCount; r++)
 	{
 		bool asks = r == kRam || reserve[r] > 0;
 		if (!asks || total[r] <= 0)
 			continue;
+		// GPU % is only measured while a GPU lease or waiter exists (it costs): until then the GPU would look idle. When
+		// it's already short of something else, that is the answer; the reading comes while it waits.
+		if (r == kGpu && last.gpuMeasurable && !last.gpuDetail)
+		{
+			gpuAskedAt = clock.Now();	// measure it from the next samples, also for a request that doesn't wait
+			if (shortOf)
+				continue;
+			return Refusal{ Refusal::Measuring, task + ": the GPU's use is being measured; it's known within a few seconds: try again then"
+				+ std::string(replacing ? "." : ", or add --wait.") };
+		}
 		double need = replacing ? std::max(0.0, reserve[r] - replacing->actual[r]) : reserve[r];
 		double keep = config.limits[r].keepFree[tier];
 		if (free[r] - need >= keep)
 			continue;
-		std::string text = task + ": needs " + FormatAmount(r, reserve[r]) + (r == kRam ? "" : std::string(" ") + ResourceName(r))
-			+ " and " + FormatAmount(r, keep) + " must stay free; " + FormatAmount(r, free[r]) + " is free now";
-		std::string culprits = Culprits(r);
-		text += culprits.empty() ? "." : ":" + culprits;
-		return Refusal{ Refusal::Budget, text };
+		// Short even if every lease ended: it waits on programs no lease holds (the owner's, Windows), which may never
+		// shrink. It may wait, but it doesn't hold up the requests behind it.
+		shortage(1u << r, freeWithoutLeases[r] - need < keep, task + ": needs " + FormatAmount(r, reserve[r])
+			+ (r == kRam ? "" : std::string(" ") + ResourceName(r)) + (keep > 0 ? " and " + FormatAmount(r, keep) + " must stay free" : std::string())
+			+ "; " + FormatAmount(r, free[r]) + " is free now", r);
 	}
+	if (shortOf)
+		return Refusal{ onlyOutside ? Refusal::Outside : Refusal::Budget, text, onlyOutside ? shortOf : blocksOf };
 	return std::nullopt;
 }
 
@@ -581,6 +680,14 @@ void LeaseBook::Observe(const MachineSample& raw)
 		sample.vramTotal	= sim.vramTotal;
 		sample.vramUsed		= sim.vramUsed + vram;
 		sample.gpuUsed		= sim.gpuUsed;
+		sample.gpuDetail	= true;
+		sample.gpuMeasurable	= true;
+	}
+	// A failed process listing comes back empty: judged on it, every holder would look gone and every lease would end.
+	if (sample.processes.empty())
+	{
+		Note("a sample came back without processes; skipped");
+		return;
 	}
 	cpuSmoothed = last.at == 0 ? sample.cpuUsed : (cpuSmoothed + sample.cpuUsed) / 2;
 	last = std::move(sample);
@@ -606,6 +713,12 @@ void LeaseBook::Observe(const MachineSample& raw)
 
 	CheckLiveness(last);
 	ServeQueue();
+	Availability now = JudgeAvailability();
+	if (now != availability)
+	{
+		availability = now;
+		Note(std::string("tray: ") + AvailabilityText(now));
+	}
 	Prune();
 }
 
@@ -761,12 +874,14 @@ void LeaseBook::Attribute(const MachineSample& sample)
 		lease.workSuspended = !lease.work.empty() && suspended == (int)lease.work.size();
 
 		bool stackRunning = false;
+		lease.stackUnknown = false;
 		if (!lease.compose.empty())
 		{
 			auto stack = sample.compose.find(lease.compose);
 			if (stack != sample.compose.end())
 			{
-				stackRunning = stack->second.running > 0;
+				stackRunning = stack->second.known && stack->second.running > 0;
+				lease.stackUnknown = !stack->second.known;
 				// One stack: charge WSL's growth since the grant. Several: they can't be split, use container numbers.
 				if (composeLeases == 1)
 					lease.actual[kRam] += (double)std::max<int64_t>(0, vmmem - lease.vmmemBaseline);
@@ -814,7 +929,10 @@ void LeaseBook::CheckLiveness(const MachineSample& sample)
 		if (!lease)
 			continue;
 		std::string label = lease->name + " (lease " + std::to_string(id) + ")";
-		bool workAlive = lease->lastWorkAt == now && lease->workSeen;
+		// Docker hasn't answered for its stack yet (just started, restarting): not "stopped", for a grace only, so a
+		// stopped Docker Desktop doesn't keep the lease forever.
+		bool unknownHolds = lease->stackUnknown && now - (lease->workSeen ? lease->lastWorkAt : lease->grantedAt) < t.neverStartedGrace;
+		bool workAlive = (lease->lastWorkAt == now && lease->workSeen) || unknownHolds;
 		bool holderAlive = HolderAliveInSample(*lease);
 
 		// Overrun and over-claim notices first: ending the lease below would lose them.
@@ -845,7 +963,7 @@ void LeaseBook::CheckLiveness(const MachineSample& sample)
 				continue;
 			}
 			// Without a holder there is no tree to watch: renewals keep the lease instead (stale below).
-			if (lease->holder && !lease->workSeen && now - lease->grantedAt >= t.neverStartedGrace)
+			if (lease->holder && !lease->workSeen && !unknownHolds && now - lease->grantedAt >= t.neverStartedGrace)
 			{
 				Transition(*lease, LeaseState::Ended, "no work started under it");
 				continue;
@@ -900,7 +1018,7 @@ void LeaseBook::ServeQueue()
 	});
 
 	int place = 1;
-	bool blocked = false;	// an earlier waiter is short of resources: later ones may not pass it
+	uint32_t blocked = 0;	// what earlier waiters are short of: later ones asking for it may not pass them
 	for (Waiter* waiter : order)
 	{
 		if (Lease* taken = FindLiveByName(waiter->name))
@@ -909,10 +1027,16 @@ void LeaseBook::ServeQueue()
 				+ " now." + kIndent + "If this is your work: AgentLease reclaim --name " + waiter->name + " --lease " + std::to_string(taken->id));
 			continue;
 		}
-		if (blocked)
+		// Its reserve is worked out again against the machine as it is now, held back or not (the owner may let it
+		// through, and the tray shows it): history's cap moves with what runs outside leases, and a waiter queued
+		// before the first sample had no cap at all.
+		const ResourceRequest& want = waiter->request.want;
+		waiter->reserve = ReserveFor(waiter->name, { *want.ram, *want.cpu, *want.gpu, *want.vram }, waiter->historyRaised);
+		if (blocked & AskMask(waiter->reserve))
 		{
 			waiter->place = place++;
 			waiter->reason = "waiting for an earlier request";
+			waiter->blocking = false;	// the earlier waiter holds newcomers itself (shortOf only counts while blocking)
 			continue;
 		}
 		auto refusal = Admit(waiter->name, waiter->reserve, !waiter->request.compose.empty(), nullptr);
@@ -926,11 +1050,72 @@ void LeaseBook::ServeQueue()
 			familyServed[FamilyOf(waiter->name)] = clock.Now();
 			continue;
 		}
+		if (refusal->kind == Refusal::Never)
+		{
+			// The machine or the limits changed since it queued: waiting can't help it, and it mustn't hold up the rest.
+			waiter->result = MakeReply(ReplyStatus::Refused, "refused", refusal->text);
+			continue;
+		}
 		waiter->place = place++;
-		waiter->reason = refusal->text;
-		if (refusal->kind == Refusal::Budget)
-			blocked = true;
+		waiter->reason = WaitingReason(*refusal);
+		waiter->blocking = refusal->kind == Refusal::Budget;
+		waiter->shortOf = refusal->shortOf;
+		if (waiter->blocking)
+			blocked |= waiter->shortOf;
 	}
+}
+
+// Why a waiter waits, as it and the tray see it: a measurement it waits for isn't something to try again.
+std::string LeaseBook::WaitingReason(const Refusal& refusal)
+{
+	if (refusal.kind == Refusal::Measuring)
+		return refusal.text.substr(0, refusal.text.find(':')) + ": waiting for the first reading (a few seconds).";
+	return refusal.text;
+}
+
+// A request doesn't pass a waiter that the queue serves before it (higher rank; or the same rank, its family served no
+// more recently) and that is short of something it asks for (`asks`, a mask). The same order as ServeQueue's, so
+// asking with or without --wait gets the same answer.
+std::optional<LeaseBook::Refusal> LeaseBook::QueueAhead(const std::string& name, int rank, uint32_t asks) const
+{
+	auto servedAt = [this](const std::string& waiterName)
+	{
+		auto it = familyServed.find(FamilyOf(waiterName));
+		return it == familyServed.end() ? 0 : it->second;
+	};
+	for (const Waiter& waiter : queue)
+	{
+		bool ahead = waiter.rank < rank || (waiter.rank == rank && servedAt(waiter.name) <= servedAt(name));
+		if (!waiter.result && ahead && waiter.blocking && (waiter.shortOf & asks))
+			return Refusal{ Refusal::Budget, "earlier requests are waiting for the same resources.", waiter.shortOf & asks };
+	}
+	return std::nullopt;
+}
+
+// What a request asks for, as a mask of resources: RAM always; a GPU task (GPU % or VRAM) counts as asking for both.
+uint32_t LeaseBook::AskMask(const ResourceValues& values)
+{
+	uint32_t mask = 1u << kRam;
+	if (values[kCpu] > 0)
+		mask |= 1u << kCpu;
+	if (values[kGpu] > 0 || values[kVram] > 0)
+		mask |= GpuMask();
+	return mask;
+}
+
+Availability LeaseBook::JudgeAvailability()
+{
+	// Not even the owner's own line holds: less RAM free than a small task must leave free, or the VRAM nearly full.
+	// (An integrated GPU reports a small dedicated VRAM, e.g. 128 MB: the floor is a tenth of the card there.)
+	bool vramLow = last.vramTotal > 0 && (double)(last.vramTotal - last.vramUsed) < std::min(kVramLowFloor, 0.1 * (double)last.vramTotal);
+	if ((double)last.ramAvailable < config.limits[kRam].keepFree[kSmall] || vramLow)
+		return Availability::PcLow;
+	bool waiting = std::any_of(queue.begin(), queue.end(), [](const Waiter& waiter) { return !waiter.result; });
+	// A normal task: a medium build (the RAM that makes a task medium, one core, no GPU), asked by nobody's family.
+	ResourceValues normal = { config.limits[kRam].mediumFrom, 1, 0, 0 };
+	if (game.Active() || waiting || Admit("broker/tray-check", normal, false, nullptr, true))
+		return Availability::AgentsFull;
+	return leases.empty() ? Availability::Free : Availability::InUse;
 }
 
 void LeaseBook::Notify(const std::string& text)
@@ -1046,6 +1231,12 @@ std::optional<Reply> LeaseBook::FindRepeat(const std::string& name, const std::s
 	auto it = repeats.find(name + "\n" + req);
 	if (it == repeats.end())
 		return std::nullopt;
+	// A repeat of a grant whose lease has ended is a new request, not "granted" for a dead lease.
+	if (!FindLive(it->second.reply.data["lease"].AsInt()))
+	{
+		repeats.erase(it);
+		return std::nullopt;
+	}
 	Reply reply = it->second.reply;
 	size_t lineEnd = reply.text.find('\n');
 	reply.text.insert(lineEnd == std::string::npos ? reply.text.size() : lineEnd, " (repeat)");
@@ -1055,7 +1246,9 @@ std::optional<Reply> LeaseBook::FindRepeat(const std::string& name, const std::s
 
 void LeaseBook::StoreRepeat(const std::string& name, const std::string& req, const Reply& reply)
 {
-	if (req.empty())
+	// Only grants: a retry of a refusal or an "exists" is asked again (it may pass now, or queue with --wait); a
+	// retry of a grant must get the grant back, not a false "exists" for its own lease.
+	if (req.empty() || reply.status != ReplyStatus::Granted)
 		return;
 	repeats[name + "\n" + req] = { clock.Now(), reply };
 }
@@ -1099,9 +1292,9 @@ static std::string CheckEstimates(const ResourceRequest& want, bool all)
 		if (!missing.empty())
 			return "say your " + JoinList(missing) + " estimate, 0 if none.";
 	}
-	auto bad = [](const std::optional<double>& value) { return value && (*value < 0 || !std::isfinite(*value)); };
+	auto bad = [](const std::optional<double>& value) { return value && (*value < 0 || !std::isfinite(*value) || *value > kEstimateMax); };
 	if (bad(want.ram) || bad(want.cpu) || bad(want.vram) || bad(want.gpu) || (want.gpu && *want.gpu > 100))
-		return "estimates can't be negative, and --gpu is a percent from 0 to 100.";
+		return "estimates must be from 0 to a real size (not negative, not absurdly large), and --gpu is a percent from 0 to 100.";
 	return "";
 }
 
@@ -1116,8 +1309,8 @@ Reply LeaseBook::Acquire(const AcquireRequest& request, uint32_t callerPid)
 	std::string problem = CheckEstimates(request.want, true);
 	if (!problem.empty())
 		return MakeReply(ReplyStatus::Refused, "refused", problem);
-	if (!request.forSeconds || *request.forSeconds <= 0)
-		return MakeReply(ReplyStatus::Refused, "refused", "say how long the work takes, e.g. --for 15m.");
+	if (!request.forSeconds || *request.forSeconds <= 0 || *request.forSeconds > kForMaxSeconds)
+		return MakeReply(ReplyStatus::Refused, "refused", "say how long the work takes, e.g. --for 15m (at most a week).");
 
 	auto caller = system.FindHolder(callerPid);
 	Reply reply;
@@ -1148,10 +1341,19 @@ Reply LeaseBook::Acquire(const AcquireRequest& request, uint32_t callerPid)
 		if (waiter.name != *name || waiter.result)
 			continue;
 		bool sameSession = (!waiter.holder && !caller) || (waiter.holder && caller && *waiter.holder == *caller);
-		if (!sameSession && waiter.holder && system.IsAlive(*waiter.holder))
+		// Another live session, or the owner's shell (its ticket has no holder to check): pick another name.
+		if (!sameSession && (!waiter.holder || !caller || system.IsAlive(*waiter.holder)))
 			return MakeReply(ReplyStatus::Refused, "refused", *name + " is already waiting in the queue for another session: pick another name (e.g. " + *name + "2).");
 		if (!request.wait)
 			return MakeReply(ReplyStatus::Refused, "refused", *name + " is already waiting in the queue (place " + std::to_string(waiter.place) + "): " + waiter.reason);
+		if (!sameSession)
+		{
+			// Its session is gone (Claude Code restarted while an old --wait still waits): the new one takes the
+			// ticket over, so the lease is granted to a live holder.
+			waiter.holder = caller;
+			waiter.rank = RankOf(*name, caller.has_value());
+		}
+		waiter.connections++;
 		reply = MakeReply(ReplyStatus::Queued, "queued", waiter.reason + kIndent + "Place " + std::to_string(waiter.place) + "; this returns when it's your turn.");
 		reply.data.Set("ticket", waiter.ticket);
 		return reply;
@@ -1162,23 +1364,13 @@ Reply LeaseBook::Acquire(const AcquireRequest& request, uint32_t callerPid)
 	ResourceValues reserve = ReserveFor(*name, estimate, historyRaised);
 	auto refusal = Admit(*name, reserve, !request.compose.empty(), nullptr);
 
-	// First come first served: a newcomer doesn't pass an earlier waiter of the same or higher rank that is short of resources.
 	int rank = RankOf(*name, caller.has_value());
 	if (!refusal)
-	{
-		for (const Waiter& waiter : queue)
-		{
-			if (!waiter.result && waiter.rank <= rank && waiter.reason != "" && waiter.reason.find("must stay free") != std::string::npos)
-			{
-				refusal = Refusal{ Refusal::Budget, "earlier requests are waiting for the same resources." };
-				break;
-			}
-		}
-	}
+		refusal = QueueAhead(*name, rank, AskMask(reserve));
 
 	if (refusal)
 	{
-		if (request.wait)
+		if (request.wait && refusal->kind != Refusal::Never)
 		{
 			Waiter waiter;
 			waiter.ticket			= nextTicket++;
@@ -1189,7 +1381,9 @@ Reply LeaseBook::Acquire(const AcquireRequest& request, uint32_t callerPid)
 			waiter.holder			= caller;
 			waiter.rank				= rank;
 			waiter.since			= clock.Now();
-			waiter.reason			= refusal->text;
+			waiter.reason			= WaitingReason(*refusal);
+			waiter.blocking			= refusal->kind == Refusal::Budget;
+			waiter.shortOf			= refusal->shortOf;
 			queue.push_back(waiter);
 			Note("queued ticket " + std::to_string(waiter.ticket) + " " + *name + ": " + refusal->text.substr(0, refusal->text.find('\n')));
 			ServeQueue();
@@ -1202,7 +1396,8 @@ Reply LeaseBook::Acquire(const AcquireRequest& request, uint32_t callerPid)
 			return reply;
 		}
 		reply = MakeReply(ReplyStatus::Refused, "refused", refusal->text);
-		reply.text += kIndent + std::string("To wait your turn, add --wait: it returns when granted (run it in the background).");
+		if (refusal->kind != Refusal::Never && refusal->kind != Refusal::Measuring)
+			reply.text += kIndent + std::string("To wait your turn, add --wait: it returns when granted (run it in the background).");
 		Note("refused " + *name + ": " + refusal->text.substr(0, refusal->text.find('\n')));
 		StoreRepeat(*name, request.req, reply);
 		AddAgentNotes(reply, caller);
@@ -1225,7 +1420,8 @@ std::optional<Reply> LeaseBook::TakeTicket(int64_t ticket)
 			continue;
 		Reply reply = *it->result;
 		StoreRepeat(it->name, it->request.req, reply);
-		queue.erase(it);
+		if (--it->connections <= 0)
+			queue.erase(it);
 		return reply;
 	}
 	return std::nullopt;
@@ -1237,7 +1433,22 @@ void LeaseBook::CancelTicket(int64_t ticket)
 	{
 		if (it->ticket != ticket)
 			continue;
+		if (--it->connections > 0)
+			return;
 		Note("ticket " + std::to_string(ticket) + " " + it->name + " left the queue");
+		queue.erase(it);
+		ServeQueue();
+		return;
+	}
+}
+
+void LeaseBook::DropTicket(int64_t ticket)
+{
+	for (auto it = queue.begin(); it != queue.end(); ++it)
+	{
+		if (it->ticket != ticket)
+			continue;
+		Note("ticket " + std::to_string(ticket) + " " + it->name + " dropped by the owner");
 		queue.erase(it);
 		ServeQueue();
 		return;
@@ -1286,6 +1497,8 @@ Reply LeaseBook::Reclaim(const ReclaimRequest& request, uint32_t callerPid)
 	std::string problem = CheckEstimates(request.want, false);
 	if (!problem.empty())
 		return MakeReply(ReplyStatus::Refused, "refused", problem);
+	if (request.forSeconds && *request.forSeconds > kForMaxSeconds)
+		return MakeReply(ReplyStatus::Refused, "refused", "--for is at most a week.");
 
 	// The claim may go down freely; going up is checked like a new request.
 	ResourceValues estimate = lease->estimate;
@@ -1295,16 +1508,41 @@ Reply LeaseBook::Reclaim(const ReclaimRequest& request, uint32_t callerPid)
 	if (request.want.vram)	estimate[kVram]	= *request.want.vram;
 	bool historyRaised = false;
 	ResourceValues reserve = ReserveFor(*name, estimate, historyRaised);
+	// Up only when the agent asks for more: history moves with what runs outside leases, and a plain re-claim (after a
+	// compaction, or to extend --for) must not be refused for it. Without a raise the reserve never grows.
 	bool up = false;
 	for (int r = 0; r < kResourceCount; r++)
-		up |= reserve[r] > lease->reserve[r];
+	{
+		if (estimate[r] > lease->estimate[r])
+			up = true;
+		else
+			reserve[r] = std::min(reserve[r], lease->reserve[r]);	// not asked for more: never grows
+	}
+	std::string notRaised;
 	if (up)
 	{
-		if (auto refusal = Admit(*name, reserve, !lease->compose.empty(), lease))
+		// Going up is checked like a new request: the budget, and the queue for what it raises.
+		ResourceValues raisedBy{};
+		for (int r = 0; r < kResourceCount; r++)
+			raisedBy[r] = std::max(0.0, reserve[r] - lease->reserve[r]);
+		uint32_t raises = AskMask(raisedBy) & ~(raisedBy[kRam] > 0 ? 0u : 1u << kRam);
+		auto refusal = Admit(*name, reserve, !lease->compose.empty(), lease);
+		if (!refusal)
+			refusal = QueueAhead(*name, RankOf(*name, caller.has_value()), raises);	// ranked as who holds it next
+		if (refusal)
 		{
-			reply = MakeReply(ReplyStatus::Refused, "refused", refusal->text + kIndent + "Lease " + std::to_string(lease->id) + " keeps its old claim.");
-			StoreRepeat(*name, request.req, reply);
-			return reply;
+			// Adopting still goes ahead with the old claim: refusing it would leave an orphaned lease to be freed. A shell
+			// with no Claude Code above it re-claiming its own lease isn't adopting.
+			bool adopting = lease->state == LeaseState::Orphaned || holder == HolderStatus::Gone || (caller && holder != HolderStatus::ThisSession);
+			if (!adopting)
+			{
+				reply = MakeReply(ReplyStatus::Refused, "refused", refusal->text + kIndent + "Lease " + std::to_string(lease->id) + " keeps its old claim.");
+				StoreRepeat(*name, request.req, reply);
+				return reply;
+			}
+			notRaised = refusal->text;
+			estimate = lease->estimate;
+			reserve = lease->reserve;
 		}
 	}
 
@@ -1319,15 +1557,30 @@ Reply LeaseBook::Reclaim(const ReclaimRequest& request, uint32_t callerPid)
 		lease->endsAt = clock.Now() + *request.forSeconds;
 		lease->overrunNoticed = false;
 	}
-	if (caller)
+	if (!caller)
+		lease->holder.reset();	// the owner's shell: renewals keep it, not a holder that is gone
+	else if (!lease->holder || *lease->holder != *caller)
+	{
+		// A new holder's own older processes (its servers, shells) aren't this work: only what it starts from now on
+		// joins the lease, and the work already attributed stays in lease->work.
 		lease->holder = caller;
+		lease->grantedTicks = clock.NowTicks();
+	}
 	Touch();
 	Note("re-claimed lease " + std::to_string(lease->id) + " " + lease->name + (adopted ? " (adopted)" : ""));
 
 	reply = MakeReply(ReplyStatus::Granted, "granted", "lease " + std::to_string(lease->id) + " re-claimed" + (adopted ? " (adopted)" : "") + ", "
 		+ Describe(*lease) + " until " + clock.FormatClock(lease->endsAt));
+	if (!notRaised.empty())
+		reply.text += kIndent + std::string("It keeps its old claim; the raise wasn't granted: ") + notRaised;
+	if (!caller)
+		reply.text += kIndent + std::string("No Claude Code process found above this command: renew every 5 minutes (AgentLease renew --lease ")
+			+ std::to_string(lease->id) + ").";
 	reply.data = LeaseJson(*lease, caller ? HolderStatus::ThisSession : HolderStatus::Unknown);
+	if (up)
+		reply.data.Set("raised", notRaised.empty());
 	StoreRepeat(*name, request.req, reply);
+	ServeQueue();	// a lowered claim may let a waiter through now
 	return reply;
 }
 
@@ -1556,7 +1809,7 @@ bool LeaseBook::WantsGpuDetail() const
 	for (const Waiter& waiter : queue)
 		if (waiter.reserve[kGpu] > 0 || waiter.reserve[kVram] > 0)
 			return true;
-	return false;
+	return gpuAskedAt != 0 && clock.Now() - gpuAskedAt < kGpuAskedKeepSeconds;
 }
 
 BookView LeaseBook::View() const
@@ -1565,6 +1818,7 @@ BookView LeaseBook::View() const
 	view.config = config;
 	view.gameActive = game.Active();
 	view.gameManual = game.Manual();
+	view.availability = availability;
 	if (game.State() == GameState::On)
 		view.gameLine = "Game mode on: " + game.Who() + " (since " + clock.FormatClock(game.Since()) + ").";
 	else if (game.State() == GameState::Lingering)
@@ -1843,12 +2097,7 @@ bool LeaseBook::Load(const Json& state)
 	for (const Json& item : state["notices"].Items())
 		notices.push_back({ nextNotice++, item["at"].AsInt(), item["text"].AsString() });
 
-	std::set<std::string> projects;
-	for (const auto& entry : leases)
-		if (!entry.second.compose.empty())
-			projects.insert(entry.second.compose);
-	if (!projects.empty())
-		system.WatchCompose(projects);
+	WatchStacks();
 	Note("loaded " + std::to_string(leases.size()) + " leases from the state file");
 	return true;
 }

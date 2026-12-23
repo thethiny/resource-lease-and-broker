@@ -24,9 +24,10 @@ Config Config::Defaults(double cpuCores)
 	config.limits[kRam] = { 1.0 * kGB, 4.0 * kGB, { 4.0 * kGB, 6.0 * kGB, 8.0 * kGB } };
 	// Up to half the cores is small, up to three quarters medium, more is big (8 / 12 of 16).
 	config.limits[kCpu] = { std::floor(cores / 2) + 1, std::floor(cores * 3 / 4) + 1, { 2, 4, 4 } };
-	// Any GPU or VRAM use is big. 2 GB of VRAM stays free for a GPU task outside game mode.
+	// Any GPU or VRAM use is big. A GPU task starts only while at most 2 GB of VRAM is in use (the owner, 2026-12-23).
 	config.limits[kGpu] = { 1, 1, { 0, 0, 0 } };
-	config.limits[kVram] = { 1, 1, { 0, 0, 2.0 * kGB } };
+	config.limits[kVram] = { 1, 1, { 0, 0, 0 } };
+	config.gpuStartVramUsed = 2 * kGB;
 
 	config.watchList =
 	{
@@ -110,6 +111,7 @@ Json Config::Save() const
 	json.Set("overClaimMargin", overClaimMargin);
 	json.Set("familyMaxLeases", familyMaxLeases);
 	json.Set("familyMaxBig", familyMaxBig);
+	json.Set("gpuStartVramUsed", gpuStartVramUsed);
 
 	if (simulation.enabled)
 	{
@@ -179,6 +181,7 @@ Config Config::Load(const Json& json, double cpuCores)
 	config.overClaimMargin	= json["overClaimMargin"].AsDouble(config.overClaimMargin);
 	config.familyMaxLeases	= (int)json["familyMaxLeases"].AsInt(config.familyMaxLeases);
 	config.familyMaxBig		= (int)json["familyMaxBig"].AsInt(config.familyMaxBig);
+	config.gpuStartVramUsed	= json["gpuStartVramUsed"].AsInt(config.gpuStartVramUsed);
 
 	const Json& sim = json["simulation"];
 	if (sim["enabled"].AsBool())

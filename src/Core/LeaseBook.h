@@ -84,6 +84,7 @@ struct Lease
 	int64_t						vmmemBaseline = 0;	// WSL's memory at the grant, for --compose
 	bool						usesJob = false;	// AgentLease run used: only the job's processes count
 	bool						workSeen = false;
+	bool						stackUnknown = false;	// --compose: Docker hasn't answered for its stack yet
 	int64_t						lastWorkAt = 0;
 	int64_t						lastProgressAt = 0;
 	uint64_t					lastIo = 0;
@@ -96,6 +97,12 @@ struct Lease
 };
 
 enum class HolderStatus { ThisSession, Alive, Gone, Unknown };
+
+// What the tray shows, worst first: the PC itself is low (not free for agents nor the owner), not free for agents
+// (a normal task would be refused, someone waits, or the owner is playing), an agent is using it (a lease runs and
+// a normal task still fits), free for agents.
+enum class Availability { Free, InUse, AgentsFull, PcLow };
+const char* AvailabilityText(Availability availability);
 
 // Read-only rows for the dialog.
 struct BookView
@@ -131,6 +138,7 @@ struct BookView
 	std::string				gameLine;
 	bool					gameActive = false;
 	bool					gameManual = false;
+	Availability			availability = Availability::Free;
 	std::string				machineLine;
 	std::vector<LeaseRow>	leases;
 	std::vector<WaiterRow>	queue;
@@ -154,9 +162,12 @@ public:
 	Reply	Mine(const std::string& project, uint32_t callerPid);
 	Reply	Status(uint32_t callerPid);
 
-	// Waiting: the result once a queued request is served, removing it; Cancel when the waiter went away.
+	// Waiting: one call per waiting connection. Take gives the result once a queued request is served (to every
+	// connection waiting on it); Cancel when one connection went away (the ticket goes with the last); Drop is the
+	// owner's, for the whole ticket.
 	std::optional<Reply>	TakeTicket(int64_t ticket);
 	void					CancelTicket(int64_t ticket);
+	void					DropTicket(int64_t ticket);
 	bool					HasTicket(int64_t ticket) const;
 
 	// The machine, every few seconds
@@ -192,8 +203,11 @@ public:
 private:
 	struct Refusal
 	{
-		enum Kind { Game, Family, Budget } kind;
+		// Never: more than this PC could give even when idle. Measuring: GPU % not known yet (no GPU detail sample).
+		// Outside: short even if every lease ended (waits, but doesn't hold up others).
+		enum Kind { Game, Family, Budget, Never, Measuring, Outside } kind;
 		std::string	text;
+		uint32_t	shortOf = 0;	// Budget / Outside: the resources (1 << Resource) it's short of
 	};
 
 	struct Waiter
@@ -209,6 +223,9 @@ private:
 		int							place = 0;
 		std::string					reason;
 		std::optional<Reply>		result;
+		int							connections = 1;	// a shell retry of --wait joins the same ticket
+		bool						blocking = false;	// short of what leases hold: later waiters and newcomers asking for it may not pass
+		uint32_t					shortOf = 0;		// what it's short of (1 << Resource)
 	};
 
 	struct HistoryEntry
@@ -247,6 +264,7 @@ private:
 	bool		HolderAliveInSample(const Lease& lease) const;
 	Lease&		CreateLease(const std::string& name, const AcquireRequest& request, const ResourceValues& reserve, const std::optional<ProcessKey>& holder);
 	Reply		GrantedReply(const Lease& lease, bool historyRaised, bool holderFound);
+	void		WatchStacks();	// tell the system which Docker stacks live leases name
 
 	// Reserves, tiers and the budget
 	ResourceValues	ReserveFor(const std::string& name, const ResourceValues& estimate, bool& historyRaised) const;
@@ -254,7 +272,8 @@ private:
 	int				TierOf(const ResourceValues& values, bool compose) const;
 	std::string		TierWhy(const ResourceValues& values, bool compose) const;
 	ResourceValues	Counts(const Lease& lease) const;
-	std::optional<Refusal>	Admit(const std::string& name, const ResourceValues& reserve, bool compose, const Lease* replacing);
+	// brief: no culprit list in the text (the tray's check every sample doesn't need it)
+	std::optional<Refusal>	Admit(const std::string& name, const ResourceValues& reserve, bool compose, const Lease* replacing, bool brief = false);
 	std::string		Culprits(int resource) const;
 	std::string		FormatAmount(int resource, double value) const;
 	std::string		DescribeValues(const ResourceValues& values) const;
@@ -263,6 +282,11 @@ private:
 	void		Attribute(const MachineSample& sample);
 	void		CheckLiveness(const MachineSample& sample);
 	void		ServeQueue();
+	Availability	JudgeAvailability();
+	static uint32_t	AskMask(const ResourceValues& values);
+	std::optional<Refusal>	QueueAhead(const std::string& name, int rank, uint32_t asks) const;
+	static std::string		WaitingReason(const Refusal& refusal);
+	static uint32_t	GpuMask() { return (1u << kGpu) | (1u << kVram); }
 	void		Notify(const std::string& text);
 	void		AddAgentNotes(Reply& reply, const std::optional<ProcessKey>& caller);
 
@@ -296,6 +320,8 @@ private:
 	GameMode						game;
 	MachineSample					last;		// latest sample, simulation applied
 	double							cpuSmoothed = 0;
+	Availability					availability = Availability::Free;	// judged after every sample
+	int64_t							gpuAskedAt = 0;	// a GPU request was refused for want of a GPU % reading
 	std::deque<std::string>			log;
 	uint64_t						logTotal = 0;
 	uint64_t						revision = 0;

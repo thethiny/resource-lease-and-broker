@@ -66,6 +66,7 @@ struct Config
 	double						overClaimMargin = 0.25;	// using this much over the reserve: owner notice
 	int							familyMaxLeases = 2;
 	int							familyMaxBig = 1;
+	int64_t						gpuStartVramUsed = 0;	// a GPU task starts only while at most this much VRAM is in use
 	Simulation					simulation;
 
 	static Config	Defaults(double cpuCores);

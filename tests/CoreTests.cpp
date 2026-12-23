@@ -88,6 +88,8 @@ struct World
 		sample.cpuUsed		= 2;
 		sample.vramTotal	= 8 * kGB;
 		sample.vramUsed		= 1 * kGB;
+		sample.gpuDetail	= true;
+		sample.gpuMeasurable	= true;
 		AddProcess(kHolderA, 0, "claude.exe", 300 * kMB);
 		AddProcess(kHolderB, 0, "claude.exe", 300 * kMB);
 		Tick(0);
@@ -729,6 +731,10 @@ static void TestQueue()
 	CHECK(granted && granted->status == ReplyStatus::Granted);
 	if (granted)
 		CHECK_TEXT(*granted, "after waiting");
+	// Both connections on the ticket get the grant; then it's gone.
+	CHECK(world.book.HasTicket(ticket));
+	auto alsoGranted = world.book.TakeTicket(ticket);
+	CHECK(alsoGranted && granted && alsoGranted->status == ReplyStatus::Granted && LeaseOf(*alsoGranted) == LeaseOf(*granted));
 	CHECK(!world.book.HasTicket(ticket));
 	// The request ID now repeats the grant.
 	CHECK_TEXT(world.book.Acquire(Build("myproj/main/build", "q1"), 1001), "(repeat)");
@@ -814,6 +820,819 @@ static void TestFamilyLimits()
 	AcquireRequest render2 = render;
 	render2.name = "myproj/main/render2";
 	CHECK_TEXT(gpu.book.Acquire(render2, 1001), "already holds a big lease");
+}
+
+// Review fixes (2026-12-23)
+
+static void TestHistoryLeavesCpuAndGpu()
+{
+	World world;
+	for (int run = 0; run < 3; run++)
+	{
+		int64_t id = LeaseOf(world.book.Acquire(Build("myproj/main/build"), 1001));
+		ProcessKey work = world.Start(kHolderA, "cmake.exe", 2 * kGB, 15);	// a build that took 15 of 16 cores
+		world.Tick(3);
+		world.Stop(work);
+		world.Tick(3);
+		CHECK(world.book.Release(id, 1001).status == ReplyStatus::Ok);
+	}
+	Reply again = world.book.Acquire(Build("myproj/main/build"), 1001);
+	CHECK(again.status == ReplyStatus::Granted);
+	CHECK(again.data["tier"].AsString() == "medium");
+}
+
+static void TestNeverGranted()
+{
+	World world;
+	AcquireRequest huge = Build("myproj/main/huge", "h1");
+	huge.want.ram = 30.0 * kGB;
+	huge.wait = true;
+	Reply reply = world.book.Acquire(huge, 1001);
+	CHECK(reply.status == ReplyStatus::Refused);
+	CHECK_TEXT(reply, "it can never be granted");
+	CHECK(reply.text.find("--wait") == std::string::npos);
+	CHECK(!reply.data.Has("ticket"));
+	// Nothing queued, so the next request isn't held behind it.
+	CHECK(world.book.Acquire(Small("myproj/main/probe"), 1001).status == ReplyStatus::Granted);
+	AcquireRequest cores = Build("other/main/cores");
+	cores.want.cpu = 15;
+	CHECK_TEXT(world.book.Acquire(cores, 2001), "it can never be granted");
+}
+
+static void TestRepeatOnlyGrants()
+{
+	World world;
+	world.book.OwnerSetGame(true);
+	Reply refused = world.book.Acquire(Build("myproj/main/build", "r1"), 1001);
+	CHECK(refused.status == ReplyStatus::Refused);
+	CHECK_TEXT(refused, "add --wait");
+	// The same request with --wait queues; it isn't the stored refusal again.
+	AcquireRequest waiting = Build("myproj/main/build", "r1");
+	waiting.wait = true;
+	Reply queued = world.book.Acquire(waiting, 1001);
+	CHECK(queued.status == ReplyStatus::Queued);
+	CHECK(queued.text.find("(repeat)") == std::string::npos);
+	world.book.CancelTicket(queued.data["ticket"].AsInt());
+	world.book.OwnerSetGame(false);
+
+	// An "exists" isn't replayed: asking again is answered afresh.
+	Reply held = world.book.Acquire(Build("myproj/main/held", "h0"), 1001);
+	CHECK(world.book.Acquire(Build("myproj/main/held", "e1"), 1001).status == ReplyStatus::Exists);
+	CHECK(world.book.Acquire(Build("myproj/main/held", "e1"), 1001).text.find("(repeat)") == std::string::npos);
+	world.book.Release(LeaseOf(held), 1001);
+
+	// A repeat of a grant whose lease ended is a new request.
+	Reply first = world.book.Acquire(Build("myproj/main/build", "g1"), 1001);
+	CHECK(first.status == ReplyStatus::Granted);
+	CHECK(world.book.Release(LeaseOf(first), 1001).status == ReplyStatus::Ok);
+	Reply again = world.book.Acquire(Build("myproj/main/build", "g1"), 1001);
+	CHECK(again.status == ReplyStatus::Granted);
+	CHECK(LeaseOf(again) != LeaseOf(first));
+	CHECK(again.text.find("(repeat)") == std::string::npos);
+}
+
+static void TestAdoptTakesOnlyNewProcesses()
+{
+	World world;
+	int64_t id = LeaseOf(world.book.Acquire(Build("myproj/main/build"), 1001));
+	world.Start(kHolderA, "cmake.exe", 2 * kGB);
+	world.Tick(3);
+	// Session B was already running its own servers before it adopts.
+	world.Start(kHolderB, "mcp-server.exe", 500 * kMB);
+	world.Tick(3);
+	world.KillHolder(kHolderA);
+	world.Tick(3);
+	CHECK(world.book.Reclaim(Reclaim("myproj/main/build", id), 2001).status == ReplyStatus::Granted);
+	world.Tick(3);
+	int64_t before = world.book.Status(2001).data["leases"][0]["processes"].AsInt();
+	CHECK(before == 2);	// cmake and its shell, not B's server and its shell
+	// What B starts from now on joins the lease.
+	world.Start(kHolderB, "ctest.exe", 300 * kMB);
+	world.Tick(3);
+	CHECK(world.book.Status(2001).data["leases"][0]["processes"].AsInt() == before + 2);
+}
+
+static void TestReclaimWithoutHolder()
+{
+	World world;
+	int64_t id = LeaseOf(world.book.Acquire(Build("myproj/main/build"), 1001));
+	world.Start(kHolderA, "cmake.exe", 2 * kGB);
+	world.Tick(3);
+	world.KillHolder(kHolderA);
+	world.Tick(3);
+	// Adopted from the owner's shell (no Claude Code above it): it stays adopted, kept by renewals.
+	Reply adopted = world.book.Reclaim(Reclaim("myproj/main/build", id), 5555);
+	CHECK(adopted.status == ReplyStatus::Granted);
+	CHECK_TEXT(adopted, "renew every 5 minutes");
+	world.Tick(3);
+	world.Tick(3);
+	CHECK(world.book.Status(5555).data["leases"][0]["state"].AsString() == "active");
+	CHECK(world.book.Renew(id, 5555).status == ReplyStatus::Ok);
+}
+
+static void TestJoinedTicketCancel()
+{
+	World world;
+	world.book.OwnerSetGame(true);
+	AcquireRequest request = Build("myproj/main/build", "j1");
+	request.wait = true;
+	int64_t ticket = world.book.Acquire(request, 1001).data["ticket"].AsInt();
+	CHECK(world.book.Acquire(request, 1002).data["ticket"].AsInt() == ticket);	// a shell retry joins it
+	// The first connection goes away: the retry still waits.
+	world.book.CancelTicket(ticket);
+	CHECK(world.book.HasTicket(ticket));
+	world.book.OwnerSetGame(false);
+	auto granted = world.book.TakeTicket(ticket);
+	CHECK(granted && granted->status == ReplyStatus::Granted);
+	CHECK(!world.book.HasTicket(ticket));
+
+	// The owner drops a ticket for every connection at once.
+	world.book.OwnerSetGame(true);
+	AcquireRequest other = Build("myproj/main/test", "j2");
+	other.wait = true;
+	int64_t second = world.book.Acquire(other, 1001).data["ticket"].AsInt();
+	world.book.Acquire(other, 1002);
+	world.book.DropTicket(second);
+	CHECK(!world.book.HasTicket(second));
+}
+
+static void TestGpuNeedsMeasuring()
+{
+	World world;
+	world.sample.gpuDetail = false;
+	world.Tick(3);
+	AcquireRequest render = Small("myproj/main/render");
+	render.want.gpu = 10;
+	CHECK(!world.book.WantsGpuDetail());
+	CHECK_TEXT(world.book.Acquire(render, 1001), "being measured");
+	CHECK(world.book.WantsGpuDetail());	// the next samples measure it
+	// A queued GPU request doesn't hold up others while it's measured.
+	render.wait = true;
+	CHECK(world.book.Acquire(render, 1001).status == ReplyStatus::Queued);
+	CHECK(world.book.Acquire(Small("other/main/probe"), 2001).status == ReplyStatus::Granted);
+	AcquireRequest helper = Small("myproj/main/helper");
+	helper.wait = true;
+	CHECK(world.book.Acquire(helper, 1001).status == ReplyStatus::Granted);	// same rank, behind it in the queue
+	// Once measured, the waiter is served.
+	world.sample.gpuDetail = true;
+	world.Tick(3);
+	CHECK(world.book.View().leases.size() == 3);
+}
+
+static void TestGpuWithoutCounters()
+{
+	World world;
+	world.sample.gpuDetail = false;
+	world.sample.gpuMeasurable = false;	// a PC without GPU counters
+	world.Tick(3);
+	AcquireRequest render = Small("myproj/main/render");
+	render.want.gpu = 10;
+	CHECK(world.book.Acquire(render, 1001).status == ReplyStatus::Granted);
+}
+
+static void TestOutsideUseDoesntBlock()
+{
+	World world;
+	world.sample.ramAvailable = 7 * kGB;	// Windows and the owner's programs use the rest; no lease holds anything
+	world.Tick(3);
+	AcquireRequest waiting = Build("myproj/main/build");
+	waiting.wait = true;
+	CHECK(world.book.Acquire(waiting, 1001).status == ReplyStatus::Queued);	// 3 GB + 6 GB free can't happen until they shrink
+	CHECK(world.book.Acquire(Small("myproj/main/probe"), 1001).status == ReplyStatus::Granted);
+}
+
+static void TestGpuStartsOnlyWithLittleVramUsed()
+{
+	World world;
+	AcquireRequest render = Small("myproj/main/render");
+	render.want.gpu = 10;
+	render.want.vram = 1.0 * kGB;
+	world.sample.vramUsed = 3 * kGB;	// over the 2 GB line
+	world.Tick(3);
+	CHECK_TEXT(world.book.Acquire(render, 1001), "a GPU task starts only while at most 2 GB is");
+	world.sample.vramUsed = 1 * kGB + kGB / 2;
+	world.Tick(3);
+	CHECK(world.book.Acquire(render, 1001).status == ReplyStatus::Granted);
+	// That lease holds 1 GB it doesn't use yet: 2.5 GB counts as in use for the next GPU task.
+	AcquireRequest second = render;
+	second.name = "other/main/render";
+	CHECK_TEXT(world.book.Acquire(second, 2001), "2.5 GB of VRAM is in use");
+	// A CPU-only task doesn't care.
+	CHECK(world.book.Acquire(Small("other/main/probe"), 2001).status == ReplyStatus::Granted);
+
+	// Little in use isn't enough: the task must also fit. 0.5 GB used on an 8 GB card, the task needs 7.75 GB.
+	World card;
+	card.sample.vramUsed = kGB / 2;
+	card.Tick(3);
+	AcquireRequest heavy = Small("myproj/main/heavy");
+	heavy.want.gpu = 10;
+	heavy.want.vram = 7.75 * kGB;
+	Reply refused = card.book.Acquire(heavy, 1001);
+	CHECK(refused.status == ReplyStatus::Refused);
+	CHECK_TEXT(refused, "needs 7.8 GB VRAM; 7.5 GB is free now");
+	// More than the card has at all: never.
+	heavy.want.vram = 8.5 * kGB;
+	CHECK_TEXT(card.book.Acquire(heavy, 1001), "it can never be granted");
+}
+
+static void TestHistoryIgnoresStrayVram()
+{
+	World world;
+	int64_t id = LeaseOf(world.book.Acquire(Build("myproj/main/build"), 1001));
+	ProcessKey work = world.Start(kHolderA, "cmake.exe", 2 * kGB);
+	world.Find(work)->vram = 40 * kMB;	// seen while the dialog was open
+	world.Tick(3);
+	world.Stop(work);
+	world.Tick(3);
+	world.book.Release(id, 1001);
+	Reply again = world.book.Acquire(Build("myproj/main/build"), 1001);
+	CHECK(again.data["tier"].AsString() == "medium");
+}
+
+static void TestReclaimUpKeepsFamilyLimits()
+{
+	World world;
+	AcquireRequest render = Small("myproj/main/render");
+	render.want.gpu = 10;
+	CHECK(world.book.Acquire(render, 1001).status == ReplyStatus::Granted);
+	int64_t probe = LeaseOf(world.book.Acquire(Small("myproj/main/probe"), 1001));
+	ReclaimRequest up = Reclaim("myproj/main/probe", probe);
+	up.want.gpu = 20;
+	CHECK_TEXT(world.book.Reclaim(up, 1001), "already holds a big lease");
+	// Raising the family's own big lease isn't counted against itself.
+	ReclaimRequest renderUp = Reclaim("myproj/main/render", world.book.Status(1001).data["leases"][0]["lease"].AsInt());
+	renderUp.want.gpu = 30;
+	CHECK(world.book.Reclaim(renderUp, 1001).status == ReplyStatus::Granted);
+}
+
+static void TestEmptySampleSkipped()
+{
+	World world;
+	world.book.Acquire(Build("myproj/main/build"), 1001);
+	world.Start(kHolderA, "cmake.exe", 2 * kGB);
+	world.Tick(3);
+	MachineSample empty = world.sample;
+	empty.processes.clear();
+	empty.at = world.machine.now += 3;
+	world.book.Observe(empty);
+	CHECK(world.book.Status(1001).data["leases"].Size() == 1);
+	CHECK(world.book.Status(1001).data["leases"][0]["state"].AsString() == "active");
+}
+
+static void TestLimitsOnInput()
+{
+	World world;
+	AcquireRequest forever = Build("myproj/main/build");
+	forever.forSeconds = INT64_MAX;
+	CHECK_TEXT(world.book.Acquire(forever, 1001), "at most a week");
+	AcquireRequest giant = Build("myproj/main/build");
+	giant.want.ram = 1e300;
+	CHECK_TEXT(world.book.Acquire(giant, 1001), "not absurdly large");
+}
+
+static void TestStackUnwatchedAfterEnd()
+{
+	World world;
+	AcquireRequest request = Small("webapp/main/tests");
+	request.compose = "webapp";
+	int64_t id = LeaseOf(world.book.Acquire(request, 2001));
+	CHECK(world.machine.watched.count("webapp"));
+	world.book.Release(id, 2001);
+	CHECK(world.machine.watched.empty());
+}
+
+static void TestGpuWaiterDoesntHoldCpuWork()
+{
+	World world;
+	AcquireRequest render = Small("render/main/a");
+	render.want.gpu = 10;
+	render.want.vram = 3.0 * kGB;	// held, not used yet: 1 + 3 GB counts as in use
+	CHECK(world.book.Acquire(render, 1001).status == ReplyStatus::Granted);
+	AcquireRequest second = render;
+	second.name = "render/main2/b";
+	second.wait = true;
+	CHECK(world.book.Acquire(second, 1001).status == ReplyStatus::Queued);	// waits for the VRAM line
+	// A build that uses no GPU isn't held behind it, same rank or not.
+	CHECK(world.book.Acquire(Build("other/main/build"), 2001).status == ReplyStatus::Granted);
+	CHECK(world.book.Acquire(Small("other/main/probe"), 2001).status == ReplyStatus::Granted);
+
+	// In the queue too: a build waiting for RAM is served when RAM frees, though the GPU waiter ahead still waits.
+	World queue;
+	CHECK(queue.book.Acquire(render, 1001).status == ReplyStatus::Granted);
+	CHECK(queue.book.Acquire(second, 1001).status == ReplyStatus::Queued);
+	queue.sample.ramAvailable = 8 * kGB;	// 3 GB + 6 GB free doesn't fit
+	queue.Tick(3);
+	AcquireRequest build = Build("other/main/build");
+	build.wait = true;
+	CHECK(queue.book.Acquire(build, 2001).status == ReplyStatus::Queued);
+	queue.sample.ramAvailable = 16 * kGB;
+	queue.Tick(3);
+	CHECK(queue.book.View().leases.size() == 2);	// the render lease and the build
+	CHECK(queue.book.View().queue.size() == 1);	// the second render still waits
+}
+
+static void TestGpuLeaseRaisesAndAdopts()
+{
+	World world;
+	AcquireRequest render = Small("render/main/a");
+	render.want.gpu = 10;
+	render.want.vram = 1.0 * kGB;
+	int64_t id = LeaseOf(world.book.Acquire(render, 1001));
+	ProcessKey work = world.Start(kHolderA, "render.exe", 1 * kGB);
+	world.Find(work)->vram = 3 * kGB;	// its own VRAM is over the 2 GB line
+	world.sample.vramUsed = 4 * kGB;
+	world.Tick(3);
+	// Raising only its RAM isn't a GPU start: granted.
+	ReclaimRequest more = Reclaim("render/main/a", id);
+	more.want.ram = 2.0 * kGB;
+	CHECK(world.book.Reclaim(more, 1001).status == ReplyStatus::Granted);
+	// Raising its VRAM: its own 3 GB doesn't count against the line (only 1 GB is used by others), and it fits.
+	ReclaimRequest moreVram = Reclaim("render/main/a", id);
+	moreVram.want.vram = 4.0 * kGB;
+	CHECK(world.book.Reclaim(moreVram, 1001).status == ReplyStatus::Granted);
+	// Its agent dies; adopting with a raise that can't be granted still adopts, with the old claim.
+	world.KillHolder(kHolderA);
+	world.Tick(3);
+	ReclaimRequest adopt = Reclaim("render/main/a", id);
+	adopt.want.vram = 7.5 * kGB;	// 4.5 GB more than it uses; 4 GB is free
+	Reply adopted = world.book.Reclaim(adopt, 2001);
+	CHECK(adopted.status == ReplyStatus::Granted);
+	CHECK_TEXT(adopted, "keeps its old claim");
+	CHECK(adopted.data["vram"].AsDouble() == 4.0 * kGB);	// the old claim, not the refused 7.5 GB
+	CHECK(adopted.data["raised"].IsNull() == false && !adopted.data["raised"].AsBool());
+	world.Tick(3);
+	CHECK(world.book.Status(2001).data["leases"][0]["state"].AsString() == "active");
+}
+
+static void TestUnknownStackHoldsForAGraceOnly()
+{
+	World world;
+	AcquireRequest request = Small("webapp/main/tests");
+	request.compose = "webapp";
+	world.book.Acquire(request, 2001);
+	world.sample.compose["webapp"].running = 0;
+	world.sample.compose["webapp"].known = false;	// Docker Desktop isn't answering
+	world.Tick(3);
+	world.Tick(world.config.timings.neverStartedGrace / 2);
+	CHECK(world.book.Status(2001).data["leases"].Size() == 1);
+	world.Tick(world.config.timings.neverStartedGrace);
+	CHECK(world.book.Status(2001).data["leases"].Size() == 0);
+}
+
+static void TestStackGoesUnknownAfterRunning()
+{
+	World world;
+	AcquireRequest request = Small("webapp/main/tests");
+	request.compose = "webapp";
+	world.book.Acquire(request, 2001);
+	world.sample.compose["webapp"].running = 2;	// it ran
+	world.Tick(3);
+	world.sample.compose["webapp"].known = false;	// then Docker Desktop quit
+	world.sample.compose["webapp"].running = 2;	// the last list it gave, now stale
+	world.Tick(world.config.timings.neverStartedGrace / 2);
+	CHECK(world.book.Status(2001).data["leases"].Size() == 1);
+	world.Tick(world.config.timings.neverStartedGrace + world.config.timings.workEndedGrace);
+	CHECK(world.book.Status(2001).data["leases"].Size() == 0);
+}
+
+static void TestQueueFlags()
+{
+	World world;
+	// M holds 10 GB it doesn't use yet; the render lease holds 3 GB of VRAM (1 + 3 counts as in use).
+	AcquireRequest memory = Build("mem/main/m");
+	memory.want.ram = 10.0 * kGB;
+	int64_t mem = LeaseOf(world.book.Acquire(memory, 1001));
+	AcquireRequest render = Small("render/main/a");
+	render.want.gpu = 10;
+	render.want.vram = 3.0 * kGB;
+	CHECK(world.book.Acquire(render, 1001).status == ReplyStatus::Granted);
+	// B needs the GPU and 3 GB of RAM: short of both, both because of leases, and every shortage is noted.
+	AcquireRequest b = Build("gfx/main/b");
+	b.want.gpu = 10;
+	b.wait = true;
+	CHECK(world.book.Acquire(b, 1001).status == ReplyStatus::Queued);
+	Reply probe = world.book.Acquire(Small("other/main/probe"), 2001);
+	CHECK_TEXT(probe, "earlier requests are waiting");	// it needs RAM too
+	// A (a session, so ahead of helper B) needs only the GPU.
+	AcquireRequest a = Small("other/x");
+	a.want.gpu = 10;
+	a.wait = true;
+	CHECK(world.book.Acquire(a, 2001).status == ReplyStatus::Queued);
+	world.Tick(3);
+	// B now waits behind A, so its own RAM shortage no longer holds a CPU-only newcomer back.
+	CHECK(world.book.Acquire(Small("third/main/probe"), 2001).status == ReplyStatus::Granted);
+	CHECK(world.book.View().queue.size() == 2);
+	world.book.Release(mem, 1001);
+}
+
+static void TestOutsideShortageDoesntBlock()
+{
+	World world;
+	AcquireRequest render = Small("render/main/a");
+	render.want.gpu = 10;
+	render.want.vram = 3.0 * kGB;
+	CHECK(world.book.Acquire(render, 1001).status == ReplyStatus::Granted);
+	world.sample.ramAvailable = 8 * kGB;	// programs outside leases use the rest
+	world.Tick(3);
+	// B is short of GPU (a lease's doing) and of RAM (no lease's doing): only the GPU shortage holds others back.
+	AcquireRequest b = Build("gfx/main/b");
+	b.want.gpu = 10;
+	b.wait = true;
+	CHECK(world.book.Acquire(b, 1001).status == ReplyStatus::Queued);
+	CHECK(world.book.Acquire(Small("other/main/probe"), 2001).status == ReplyStatus::Granted);
+}
+
+static void TestNewcomerFollowsQueueOrder()
+{
+	World world;
+	world.sample.ramAvailable = 14 * kGB;
+	world.Tick(3);
+	// Family f1 was served a lease; then its next request waits for RAM that lease holds.
+	AcquireRequest hold = Build("f1/main/hold");
+	hold.want.ram = 3.5 * kGB;
+	int64_t held = LeaseOf(world.book.Acquire(hold, 1001));
+	AcquireRequest w = Build("f1/main/w");
+	w.want.ram = 5.0 * kGB;
+	w.wait = true;
+	CHECK(world.book.Acquire(w, 1001).status == ReplyStatus::Queued);	// 10.5 GB free, 5 + 8 must stay
+	// A family never served is ahead of it in the queue: asked with or without --wait, the answer is the same.
+	Reply plain = world.book.Acquire(Small("f2/main/n"), 2001);
+	AcquireRequest waiting = Small("f3/main/n");
+	waiting.wait = true;
+	Reply queued = world.book.Acquire(waiting, 2001);
+	CHECK(plain.status == ReplyStatus::Granted && queued.status == ReplyStatus::Granted);
+	// A newcomer from f1 itself (served no earlier) doesn't pass it.
+	CHECK_TEXT(world.book.Acquire(Small("f1/main/n"), 1001), "earlier requests are waiting");
+	world.book.Release(held, 1001);
+}
+
+static void TestTicketOfAGoneSession()
+{
+	World world;
+	world.book.OwnerSetGame(true);	// everything heavy waits
+	AcquireRequest request = Build("myproj/main/build");
+	request.wait = true;
+	int64_t ticket = world.book.Acquire(request, 1001).data["ticket"].AsInt();
+	world.KillHolder(kHolderA);	// Claude Code restarted; the old --wait still waits
+	// The new session (B here) asks under the same name: it takes the ticket over.
+	CHECK_TEXT(world.book.Acquire(request, 5555), "pick another name");	// not the owner's shell
+	CHECK(world.book.Acquire(request, 2001).data["ticket"].AsInt() == ticket);
+	world.book.OwnerSetGame(false);
+	auto granted = world.book.TakeTicket(ticket);
+	CHECK(granted && granted->status == ReplyStatus::Granted);
+	world.Tick(3);
+	CHECK(world.book.Status(2001).data["leases"].Size() == 1);
+	CHECK(world.book.Status(2001).data["leases"][0]["holder"].AsString() == "this-session");
+
+	// The owner's shell waiting under a name: a Claude session can't join it.
+	World owner;
+	owner.book.OwnerSetGame(true);
+	AcquireRequest shell = Build("owner/main/build");
+	shell.wait = true;
+	CHECK(owner.book.Acquire(shell, 5555).status == ReplyStatus::Queued);
+	CHECK_TEXT(owner.book.Acquire(shell, 1001), "pick another name");
+}
+
+static void TestRaiseRespectsTheQueue()
+{
+	World world;
+	world.sample.ramAvailable = 14 * kGB;
+	world.Tick(3);
+	AcquireRequest small = Build("f1/main/l");	// 3 GB, medium
+	int64_t lease = LeaseOf(world.book.Acquire(small, 1001));
+	AcquireRequest w = Build("f2/main/w");
+	w.want.ram = 5.0 * kGB;
+	w.wait = true;
+	CHECK(world.book.Acquire(w, 2001).status == ReplyStatus::Queued);	// 11 GB free, 5 + 8 must stay
+	// Raising the running lease's RAM would fit the budget, but the waiter is ahead for RAM.
+	ReclaimRequest up = Reclaim("f1/main/l", lease);
+	up.want.ram = 3.5 * kGB;
+	CHECK_TEXT(world.book.Reclaim(up, 1001), "earlier requests are waiting");
+	// Lowering it lets the waiter through at once, without waiting for a sample.
+	ReclaimRequest down = Reclaim("f1/main/l", lease);
+	down.want.ram = 0.5 * kGB;
+	CHECK(world.book.Reclaim(down, 1001).status == ReplyStatus::Granted);
+	CHECK(world.book.View().leases.size() == 2);
+}
+
+static void TestRaiseRankAndMask()
+{
+	World world;
+	world.sample.ramAvailable = 14 * kGB;
+	world.Tick(3);
+	AcquireRequest one = Build("p/build");
+	one.want.ram = 1.5 * kGB;
+	int64_t lease = LeaseOf(world.book.Acquire(one, 5555));	// the owner's shell: no holder
+	AcquireRequest two = Build("s/build");
+	two.want.ram = 1.5 * kGB;
+	int64_t session = LeaseOf(world.book.Acquire(two, 1001));	// a session's
+	AcquireRequest w = Build("q/w");	// a session (rank 1), its family not served yet: ahead of both
+	w.want.ram = 5.0 * kGB;
+	w.want.cpu = 1;	// short of RAM only
+	w.wait = true;
+	CHECK(world.book.Acquire(w, 2001).status == ReplyStatus::Queued);	// 11 GB free, 5 + 8 must stay
+	// A CPU-only raise isn't held by a waiter that is short only of RAM.
+	ReclaimRequest cpu = Reclaim("s/build", session);
+	cpu.want.cpu = 6;
+	CHECK(world.book.Reclaim(cpu, 1001).status == ReplyStatus::Granted);
+	// A Claude session re-claiming it with a RAM raise is ranked as a session, not as the owner: the waiter is ahead.
+	ReclaimRequest ram = Reclaim("p/build", lease);
+	ram.want.ram = 3.5 * kGB;
+	CHECK_TEXT(world.book.Reclaim(ram, 1001), "earlier requests are waiting");
+}
+
+static void TestNeverEvenInGameMode()
+{
+	World world;
+	world.book.OwnerSetGame(true);
+	AcquireRequest huge = Build("myproj/main/huge");
+	huge.want.ram = 30.0 * kGB;
+	huge.wait = true;
+	Reply reply = world.book.Acquire(huge, 1001);
+	CHECK(reply.status == ReplyStatus::Refused);
+	CHECK_TEXT(reply, "it can never be granted");
+}
+
+static void TestNothingGrantedBeforeASample()
+{
+	FakeMachine machine;
+	machine.holderOfCaller[1001] = kHolderA;
+	LeaseBook book(machine, machine);
+	book.SetConfig(Config::Defaults(16));
+	MachineSample empty;	// the first listing failed: skipped
+	empty.at = machine.now;
+	book.Observe(empty);
+	AcquireRequest request = Build("myproj/main/build");
+	CHECK_TEXT(book.Acquire(request, 1001), "being measured");
+	request.wait = true;
+	Reply queued = book.Acquire(request, 1001);
+	CHECK(queued.status == ReplyStatus::Queued);
+	CHECK_TEXT(queued, "waiting for the first reading");
+	CHECK(queued.text.find("--wait") == std::string::npos);
+	// A later waiter isn't held back by it.
+	machine.holderOfCaller[2001] = kHolderB;
+	AcquireRequest other = Small("other/main/probe");
+	other.wait = true;
+	CHECK(book.Acquire(other, 2001).status == ReplyStatus::Queued);
+	CHECK(book.View().queue.size() == 2);
+
+	// The first real sample serves both, with history capped against that sample.
+	World world;	// a machine with a sample, for its numbers
+	world.sample.at = ++machine.now;
+	book.Observe(world.sample);
+	CHECK(book.TakeTicket(queued.data["ticket"].AsInt()).has_value());
+	CHECK(book.View().leases.size() == 2);
+}
+
+static void TestWaiterQueuedBeforeASampleGetsTheCap()
+{
+	World world;
+	for (int run = 0; run < 3; run++)
+	{
+		int64_t id = LeaseOf(world.book.Acquire(Build("hist/main/build"), 1001));
+		ProcessKey work = world.Start(kHolderA, "cmake.exe", 16 * kGB);
+		world.Tick(3);
+		world.Stop(work);
+		world.Tick(3);
+		world.book.Release(id, 1001);
+	}
+	// A restarted broker whose first listing failed: the history is back, but no sample to cap it against.
+	LeaseBook restored(world.machine, world.machine);
+	CHECK(restored.Load(*Json::Parse(world.book.Save().Dump())));
+	restored.SetConfig(world.config);
+	AcquireRequest request = Build("hist/main/build");
+	request.wait = true;
+	int64_t ticket = restored.Acquire(request, 1001).data["ticket"].AsInt();
+	// The first sample caps it (32 - 8 - 12 = 12 GB, which fits 20 GB free), so it's granted, not stuck at 16 GB.
+	world.sample.at = world.machine.now += 3;
+	restored.Observe(world.sample);
+	auto granted = restored.TakeTicket(ticket);
+	CHECK(granted && granted->status == ReplyStatus::Granted);
+	if (granted)
+	{
+		CHECK(granted->data["reserveRam"].AsDouble() == 12.0 * kGB);
+		CHECK_TEXT(*granted, "Held: 12 GB");
+	}
+
+	// A raise on a re-claim before the first sample: refused for its own session, and not told to --wait.
+	LeaseBook early(world.machine, world.machine);
+	int64_t id = LeaseOf(world.book.Acquire(Small("re/main/x"), 1001));
+	CHECK(early.Load(*Json::Parse(world.book.Save().Dump())));
+	ReclaimRequest up = Reclaim("re/main/x", id);
+	up.want.ram = 1.0 * kGB;
+	Reply refused = early.Reclaim(up, 1001);
+	CHECK(refused.status == ReplyStatus::Refused);
+	CHECK_TEXT(refused, "being measured");
+	CHECK(refused.text.find("--wait") == std::string::npos);
+}
+
+static void TestHeldBackWaiterGetsTheCap()
+{
+	World world;
+	for (int run = 0; run < 3; run++)
+	{
+		int64_t id = LeaseOf(world.book.Acquire(Build("hist/main/build"), 1001));
+		ProcessKey work = world.Start(kHolderA, "cmake.exe", 16 * kGB);
+		world.Tick(3);
+		world.Stop(work);
+		world.Tick(3);
+		world.book.Release(id, 1001);
+	}
+	AcquireRequest hold = Build("hold/x");
+	hold.want.ram = 6.0 * kGB;
+	CHECK(world.book.Acquire(hold, 2001).status == ReplyStatus::Granted);	// holds 6 GB it doesn't use yet
+
+	// Restarted, first listing failed: both queue before any sample.
+	LeaseBook restored(world.machine, world.machine);
+	CHECK(restored.Load(*Json::Parse(world.book.Save().Dump())));
+	restored.SetConfig(world.config);
+	AcquireRequest first = Build("a/w");	// a session: served first
+	first.want.ram = 7.0 * kGB;
+	first.want.cpu = 1;
+	first.wait = true;
+	restored.Acquire(first, 2001);
+	AcquireRequest history = Build("hist/main/build");	// a helper whose history peaked at 16 GB
+	history.wait = true;
+	int64_t ticket = restored.Acquire(history, 1001).data["ticket"].AsInt();
+
+	// The first sample: the session's request waits for the 6 GB lease (14 GB free, 7 + 8 must stay), and the
+	// helper waits behind it, its reserve already capped at 12 GB.
+	world.sample.at = world.machine.now += 3;
+	restored.Observe(world.sample);
+	BookView view = restored.View();
+	CHECK(view.queue.size() == 2);
+	if (view.queue.size() == 2)
+	{
+		CHECK(view.queue[1].reason == "waiting for an earlier request");
+		CHECK(view.queue[1].wants.find("12 GB") == 0);
+	}
+	// The owner lets it through: with the capped reserve.
+	CHECK(restored.OwnerGrant(ticket).status != ReplyStatus::Error);
+	auto granted = restored.TakeTicket(ticket);
+	CHECK(granted && granted->data["reserveRam"].AsDouble() == 12.0 * kGB);
+	if (granted)
+		CHECK_TEXT(*granted, "Held: 12 GB");
+}
+
+static void TestNeverBeforeMeasuring()
+{
+	World world;
+	world.sample.gpuDetail = false;
+	world.Tick(3);
+	AcquireRequest render = Small("render/main/a");
+	render.want.gpu = 10;
+	render.want.vram = 9.0 * kGB;	// an 8 GB card
+	CHECK_TEXT(world.book.Acquire(render, 1001), "it can never be granted");
+}
+
+static void TestReclaimEdges()
+{
+	World world;
+	// A raise reports raised: true.
+	int64_t id = LeaseOf(world.book.Acquire(Build("edge/main/a"), 1001));
+	ReclaimRequest up = Reclaim("edge/main/a", id);
+	up.want.ram = 4.0 * kGB;
+	Reply raised = world.book.Reclaim(up, 1001);
+	CHECK(raised.status == ReplyStatus::Granted && raised.data["raised"].AsBool());
+	ReclaimRequest plain = Reclaim("edge/main/a", id);
+	CHECK(world.book.Reclaim(plain, 1001).data["raised"].IsNull());
+	// A shell adopting an orphaned lease with a raise that can't be granted still adopts it.
+	world.Start(kHolderA, "cmake.exe", 1 * kGB);
+	world.Tick(3);
+	world.KillHolder(kHolderA);
+	world.Tick(3);
+	CHECK(world.book.Status(5555).data["leases"][0]["state"].AsString() == "orphaned");
+	ReclaimRequest shell = Reclaim("edge/main/a", id);
+	shell.want.ram = 30.0 * kGB;
+	Reply adopted = world.book.Reclaim(shell, 5555);
+	CHECK(adopted.status == ReplyStatus::Granted);
+	CHECK_TEXT(adopted, "keeps its old claim");
+	world.Tick(3);
+	CHECK(world.book.Status(5555).data["leases"][0]["state"].AsString() == "active");
+
+	// The moment between a holder dying and the next sample: a shell's re-claim still adopts.
+	World fresh;
+	int64_t other = LeaseOf(fresh.book.Acquire(Build("edge/main/b"), 1001));
+	fresh.KillHolder(kHolderA);	// no sample yet: the lease is still active
+	ReclaimRequest early = Reclaim("edge/main/b", other);
+	early.want.ram = 30.0 * kGB;
+	CHECK(fresh.book.Reclaim(early, 5555).status == ReplyStatus::Granted);
+}
+
+static void TestMeasuringWaitsBehindRam()
+{
+	World world;
+	world.sample.gpuDetail = false;	// no GPU reading yet
+	world.sample.ramAvailable = 7 * kGB;
+	world.Tick(3);
+	AcquireRequest render = Build("render/main/a");	// 3 GB: short of RAM for a big task
+	render.want.gpu = 10;
+	Reply reply = world.book.Acquire(render, 1001);
+	CHECK_TEXT(reply, "must stay free");	// the RAM shortage is the answer, not "being measured"
+	CHECK(world.book.WantsGpuDetail());	// and the reading is on its way
+}
+
+static void TestSmallCardIsntLow()
+{
+	World world;
+	world.sample.vramTotal = 128 * kMB;	// an integrated GPU's dedicated memory
+	world.sample.vramUsed = 100 * kMB;
+	world.Tick(3);
+	CHECK(world.book.View().availability == Availability::Free);
+	world.sample.vramUsed = 125 * kMB;
+	world.Tick(3);
+	CHECK(world.book.View().availability == Availability::PcLow);
+
+	// An 8 GB card: low under 512 MB free, not under 10 % (800 MB).
+	world.sample.vramTotal = 8 * kGB;
+	world.sample.vramUsed = 8 * kGB - 600 * kMB;
+	world.Tick(3);
+	CHECK(world.book.View().availability == Availability::Free);
+	world.sample.vramUsed = 8 * kGB - 400 * kMB;
+	world.Tick(3);
+	CHECK(world.book.View().availability == Availability::PcLow);
+}
+
+static void TestShellRaiseRefused()
+{
+	World world;
+	int64_t id = LeaseOf(world.book.Acquire(Small("owner/main/build"), 5555));	// a shell with no Claude Code above it
+	ReclaimRequest up = Reclaim("owner/main/build", id);
+	up.want.ram = 30.0 * kGB;
+	CHECK(world.book.Reclaim(up, 5555).status == ReplyStatus::Refused);
+	// A plain re-claim (only --for) is never refused.
+	ReclaimRequest extend = Reclaim("owner/main/build", id);
+	extend.forSeconds = 30 * 60;
+	CHECK(world.book.Reclaim(extend, 5555).status == ReplyStatus::Granted);
+}
+
+static void TestPlainReclaimIgnoresHistoryDrift()
+{
+	World world;
+	for (int run = 0; run < 3; run++)
+	{
+		int64_t id = LeaseOf(world.book.Acquire(Build("hist/main/build"), 1001));
+		ProcessKey work = world.Start(kHolderA, "cmake.exe", 16 * kGB);	// far over what could fit now
+		world.Tick(3);
+		world.Stop(work);
+		world.Tick(3);
+		world.book.Release(id, 1001);
+	}
+	Reply granted = world.book.Acquire(Build("hist/main/build"), 1001);	// history capped at 32 - 8 - 12 = 12 GB
+	CHECK(granted.status == ReplyStatus::Granted);
+	CHECK(world.book.Acquire(Small("x/main/a"), 2001).status == ReplyStatus::Granted);
+	// Programs outside leases shrink, so the cap (and history's reserve) rises to 13 GB.
+	world.sample.ramAvailable = 21 * kGB;
+	world.Tick(3);
+	// Re-claiming after a compaction, asking for nothing more, is never refused for that.
+	ReclaimRequest same = Reclaim("hist/main/build", LeaseOf(granted));
+	same.forSeconds = 20 * 60;
+	Reply again = world.book.Reclaim(same, 1001);
+	CHECK(again.status == ReplyStatus::Granted);
+	CHECK(again.data["reserveRam"].AsDouble() == granted.data["reserveRam"].AsDouble());	// it never grows unasked
+	// Raising only CPU doesn't bring RAM drift with it either.
+	ReclaimRequest cpu = Reclaim("hist/main/build", LeaseOf(granted));
+	cpu.want.cpu = 6;
+	Reply moreCpu = world.book.Reclaim(cpu, 1001);
+	CHECK(moreCpu.status == ReplyStatus::Granted && moreCpu.data["reserveRam"].AsDouble() == granted.data["reserveRam"].AsDouble());
+}
+
+static void TestAvailability()
+{
+	World world;
+	CHECK(world.book.View().availability == Availability::Free);
+	int64_t id = LeaseOf(world.book.Acquire(Build("myproj/main/build"), 1001));
+	world.Tick(3);
+	CHECK(world.book.View().availability == Availability::InUse);
+	world.book.OwnerSetGame(true);
+	world.Tick(3);
+	CHECK(world.book.View().availability == Availability::AgentsFull);
+	world.book.OwnerSetGame(false);
+	world.book.Release(id, 1001);
+	// A normal task (1 GB) wouldn't fit: 6 GB must stay free and only 6.5 GB is.
+	world.sample.ramAvailable = 6 * kGB + kGB / 2;
+	world.Tick(3);
+	CHECK(world.book.View().availability == Availability::AgentsFull);
+	// Under the owner's own line (4 GB): not free for anyone.
+	world.sample.ramAvailable = 3 * kGB;
+	world.Tick(3);
+	CHECK(world.book.View().availability == Availability::PcLow);
+	world.sample.ramAvailable = 20 * kGB;
+	world.sample.vramUsed = 8 * kGB - 100 * kMB;	// the VRAM nearly full
+	world.Tick(3);
+	CHECK(world.book.View().availability == Availability::PcLow);
+	world.sample.vramUsed = 1 * kGB;
+	world.Tick(3);
+	CHECK(world.book.View().availability == Availability::Free);
+	// Someone waiting in the queue: not free for agents, even though a normal 1 GB task alone would fit in 8 GB.
+	world.sample.ramAvailable = 8 * kGB;
+	world.Tick(3);
+	CHECK(world.book.View().availability == Availability::Free);
+	AcquireRequest waiting = Build("myproj/main/build");	// 3 GB + 6 GB free: waits
+	waiting.wait = true;
+	CHECK(world.book.Acquire(waiting, 1001).status == ReplyStatus::Queued);
+	world.Tick(3);
+	CHECK(world.book.View().availability == Availability::AgentsFull);
 }
 
 static void TestOwnerActions()
@@ -924,6 +1743,7 @@ static void TestSaveAndLoad()
 	CHECK_TEXT(restored.Acquire(Build("myproj/main/build"), 1002), "holder: this session");
 	CHECK(restored.View().gameActive);
 	restored.OwnerSetGame(false);
+	restored.Observe(world.sample);	// a restarted broker judges nothing before its first sample
 	CHECK(LeaseOf(restored.Acquire(Small("other/main"), 1001)) == 4);
 
 	// History survives: the released test (its work peaked at 1 GB) raises a new 200 MB claim.
@@ -941,6 +1761,7 @@ static void TestSaveAndLoad()
 	LeaseBook fixed(world.machine, world.machine);
 	CHECK(fixed.Load(damaged));
 	CHECK(fixed.Status(1001).data["leases"].Size() == 1);
+	fixed.Observe(world.sample);
 	CHECK(LeaseOf(fixed.Acquire(Small("new/main"), 1001)) == 78);
 	CHECK(!fixed.Load(Json::Object()));
 
@@ -1024,6 +1845,42 @@ int main()
 	RUN(TestQueueOrderAndFamilies);
 	RUN(TestBlockedHeadHoldsNewcomers);
 	RUN(TestFamilyLimits);
+	RUN(TestHistoryLeavesCpuAndGpu);
+	RUN(TestNeverGranted);
+	RUN(TestRepeatOnlyGrants);
+	RUN(TestAdoptTakesOnlyNewProcesses);
+	RUN(TestReclaimWithoutHolder);
+	RUN(TestJoinedTicketCancel);
+	RUN(TestGpuNeedsMeasuring);
+	RUN(TestGpuWithoutCounters);
+	RUN(TestOutsideUseDoesntBlock);
+	RUN(TestGpuStartsOnlyWithLittleVramUsed);
+	RUN(TestHistoryIgnoresStrayVram);
+	RUN(TestReclaimUpKeepsFamilyLimits);
+	RUN(TestEmptySampleSkipped);
+	RUN(TestLimitsOnInput);
+	RUN(TestStackUnwatchedAfterEnd);
+	RUN(TestGpuWaiterDoesntHoldCpuWork);
+	RUN(TestGpuLeaseRaisesAndAdopts);
+	RUN(TestUnknownStackHoldsForAGraceOnly);
+	RUN(TestStackGoesUnknownAfterRunning);
+	RUN(TestQueueFlags);
+	RUN(TestOutsideShortageDoesntBlock);
+	RUN(TestNewcomerFollowsQueueOrder);
+	RUN(TestTicketOfAGoneSession);
+	RUN(TestRaiseRespectsTheQueue);
+	RUN(TestRaiseRankAndMask);
+	RUN(TestNeverEvenInGameMode);
+	RUN(TestNothingGrantedBeforeASample);
+	RUN(TestWaiterQueuedBeforeASampleGetsTheCap);
+	RUN(TestHeldBackWaiterGetsTheCap);
+	RUN(TestNeverBeforeMeasuring);
+	RUN(TestReclaimEdges);
+	RUN(TestMeasuringWaitsBehindRam);
+	RUN(TestSmallCardIsntLow);
+	RUN(TestShellRaiseRefused);
+	RUN(TestPlainReclaimIgnoresHistoryDrift);
+	RUN(TestAvailability);
 	RUN(TestOwnerActions);
 	RUN(TestCompose);
 	RUN(TestSimulation);

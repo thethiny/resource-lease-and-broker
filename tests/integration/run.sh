@@ -295,7 +295,8 @@ scenario_budget()	# step 3
 	lease s4 acquire --name bud/main2/c --ram 10M --cpu 1 $ACQ --for 1m
 	expect "small still fits" "$OUT" "(small: 50 MB stays free)"
 	local c=$(lease_id "$OUT")
-	lease s4 acquire --name bud/main3/gpu --ram 10M --cpu 1 --gpu 10 --vram 30M --for 1m
+	# --cpu 0.5: with a and c holding a core each, a whole core would need the pretend machine's CPU at exactly 0 (flaky)
+	lease s4 acquire --name bud/main3/gpu --ram 10M --cpu 0.5 --gpu 10 --vram 30M --for 1m
 	expect "GPU work is big" "$OUT" "big: 150 MB stays free"
 	local g=$(lease_id "$OUT")
 	lease s4 release --lease $a

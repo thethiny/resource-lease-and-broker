@@ -76,7 +76,11 @@ void Broker::Start()
 
 void Broker::Stop()
 {
-	stopping = true;
+	// Once stopping, no sample is applied and no request is answered, so nothing changes after the saver's last write.
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		stopping = true;
+	}
 	Wake();
 	if (sampler.joinable())
 		sampler.join();
@@ -112,6 +116,8 @@ void Broker::SampleLoop()
 		MachineSample sample = system.Sample(gpuDetail);	// outside the lock: requests aren't held up by it
 		ULONGLONG sampled = GetTickCount64();
 		std::lock_guard<std::mutex> guard(lock);
+		if (stopping)
+			return;	// a sample taken while the broker was told to stop: not applied (the saver may be done)
 		ULONGLONG locked = GetTickCount64();
 		book.Observe(sample);
 		AfterChange();
@@ -217,7 +223,12 @@ void Broker::Serve(HANDLE pipe)
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		auto request = Json::Parse(message);
-		if (!request)
+		if (stopping)
+		{
+			reply.status = ReplyStatus::Error;
+			reply.text = "error     the broker is stopping; ask again when it runs.";
+		}
+		else if (!request)
 		{
 			reply.status = ReplyStatus::Error;
 			reply.text = "error     the request is not valid JSON.";
@@ -240,10 +251,18 @@ void Broker::Serve(HANDLE pipe)
 		std::unique_lock<std::mutex> guard(lock);
 		for (;;)
 		{
+			// A result that is ready is given even while stopping (a grant is already in the saved state; taking it
+			// changes only the queue, which isn't saved).
 			if (auto result = book.TakeTicket(ticket))
 			{
 				reply = *result;
 				AfterChange();
+				break;
+			}
+			// Stopping: answer without touching the queue (a cancel could grant someone after the last save).
+			if (stopping)
+			{
+				reply = Reply{ ReplyStatus::Error, "error     the broker is stopping; ask again when it runs." };
 				break;
 			}
 			if (!book.HasTicket(ticket))
@@ -299,7 +318,7 @@ Reply Broker::OwnerGrant(int64_t ticket)
 void Broker::OwnerDropTicket(int64_t ticket)
 {
 	std::lock_guard<std::mutex> guard(lock);
-	book.CancelTicket(ticket);
+	book.DropTicket(ticket);
 	AfterChange();
 }
 

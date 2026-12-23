@@ -4,8 +4,10 @@
 #include "../Core/GameMode.h"
 #include "../Core/Pattern.h"
 #include "../Platform/WinSystem.h"
+#include "../Resources.h"
 #include <windows.h>
 #include <commctrl.h>
+#include <shellapi.h>
 #include <wincodec.h>
 #include <cmath>
 #include <cstdio>
@@ -35,6 +37,14 @@ namespace
 
 	constexpr UINT_PTR kRefreshTimer = 1;
 	constexpr UINT_PTR kScreenshotTimer = 2;
+
+	// Tray
+	constexpr UINT kTrayMessage = WM_APP + 1;
+	constexpr UINT kTrayId = 1;
+	enum : int { kTrayOpen = 1000, kTrayAutostart, kTrayStop };
+	const wchar_t* const kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+	const wchar_t* const kRunValue = L"AgentResourceBroker";
+	const wchar_t* const kShowMessageName = L"AgentResourceBroker.Show";
 	constexpr int kLimitColumns = 5;	// medium from, big from, free after small / medium / big
 
 	struct Ui
@@ -58,6 +68,13 @@ namespace
 		bool			limitsEdited = false;
 		bool			fillingWatch = false;
 		std::wstring	screenshots;
+
+		UINT			taskbarCreated = 0;	// Explorer restarted (or the DPI changed): the tray icon must be added again
+		UINT			showMessage = 0;	// a second start of the broker asks this one to show its window
+		bool			trayShown = false;	// what the tray icon shows now
+		Availability	trayAvailability = Availability::Free;
+		size_t			trayCount = 0;
+		ULONGLONG		trayRetryAt = 0;	// a failed add waits this long before the next try
 	};
 
 	Ui ui;
@@ -322,14 +339,97 @@ namespace
 		ui.limitsEdited = false;
 	}
 
+	void Refresh();
+
+	// The tray icon: the cube with the badge for how free the PC is (LeaseBook judges it), and in its tooltip that
+	// state and how many things wait for the owner.
+	void UpdateTray(Availability availability, size_t count, bool add)
+	{
+		if (!add && ui.trayShown && availability == ui.trayAvailability && count == ui.trayCount)
+			return;
+		if (!add && !ui.trayShown && GetTickCount64() < ui.trayRetryAt)
+			return;
+		static const int kIcons[] = { kAppIcon, kIconInUse, kIconFull, kIconLow };
+		NOTIFYICONDATAW data{ sizeof(data) };
+		data.hWnd = ui.window;
+		data.uID = kTrayId;
+		data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
+		data.uCallbackMessage = kTrayMessage;
+		data.hIcon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(kIcons[(int)availability]), IMAGE_ICON,
+			GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()), GetSystemMetricsForDpi(SM_CYSMICON, GetDpiForSystem()), 0);
+		std::wstring tip = L"Agent Resource Broker: " + W(AvailabilityText(availability))
+			+ (count ? L" (" + std::to_wstring(count) + L" waiting for you)" : std::wstring());
+		wcsncpy_s(data.szTip, tip.c_str(), _TRUNCATE);
+		// At logon the shell can time out an add without a TaskbarCreated to follow, and a DPI change sends
+		// TaskbarCreated for an icon that still exists: a failed modify adds, a failed add is tried at the next refresh.
+		bool shown = !add && Shell_NotifyIconW(NIM_MODIFY, &data);
+		if (!shown)
+		{
+			Shell_NotifyIconW(NIM_DELETE, &data);
+			shown = Shell_NotifyIconW(NIM_ADD, &data) != FALSE;
+			data.uVersion = NOTIFYICON_VERSION_4;
+			if (shown)
+				Shell_NotifyIconW(NIM_SETVERSION, &data);
+		}
+		if (data.hIcon)
+			DestroyIcon(data.hIcon);	// the shell keeps its own copy
+		ui.trayShown = shown;
+		if (!shown)
+			ui.trayRetryAt = GetTickCount64() + 30000;
+		ui.trayAvailability = availability;
+		ui.trayCount = count;
+	}
+
+	void ShowWindowFromTray()
+	{
+		ShowWindow(ui.window, IsIconic(ui.window) ? SW_RESTORE : SW_SHOW);
+		SetForegroundWindow(ui.window);
+		ui.broker->SetDialogVisible(true);
+		Refresh();
+	}
+
+	void StopBroker()
+	{
+		if (MessageBoxW(ui.window, L"Stop the broker? Agents can't get leases until it runs again. Leases are kept and picked up when it starts.",
+			L"Agent Resource Broker", MB_YESNO | MB_ICONQUESTION) == IDYES)
+			DestroyWindow(ui.window);
+	}
+
+	void TrayMenu(POINT at)
+	{
+		HMENU menu = CreatePopupMenu();
+		AppendMenuW(menu, MF_STRING, kTrayOpen, L"Open");
+		AppendMenuW(menu, MF_STRING | (StartsWithWindows() ? MF_CHECKED : 0), kTrayAutostart, L"Start with Windows");
+		AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+		AppendMenuW(menu, MF_STRING, kTrayStop, L"Stop the broker");
+		SetMenuDefaultItem(menu, kTrayOpen, FALSE);
+		SetForegroundWindow(ui.window);	// so the menu closes when the owner clicks elsewhere
+		int chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, ui.window, nullptr);
+		PostMessageW(ui.window, WM_NULL, 0, 0);	// the documented fix for a tray menu that won't close the second time
+		DestroyMenu(menu);
+		if (chosen == kTrayOpen)
+			ShowWindowFromTray();
+		else if (chosen == kTrayAutostart && !SetStartWithWindows(!StartsWithWindows()))
+			MessageBoxW(ui.window, L"Couldn't change \"Start with Windows\".", L"Agent Resource Broker", MB_OK | MB_ICONWARNING);
+		else if (chosen == kTrayStop)
+			StopBroker();
+	}
+
 	void Refresh()
 	{
 		ui.view = ui.broker->View();
 		const BookView& view = ui.view;
 
+		size_t waiting = view.notices.size() + view.queue.size();
+		if (ui.screenshots.empty())
+			UpdateTray(view.availability, waiting, false);
+		// Hidden in the tray: only the icon needs to be current.
+		if ((!IsWindowVisible(ui.window) || IsIconic(ui.window)) && ui.screenshots.empty())
+			return;
+
 		std::wstring title = L"Agent Resource Broker";
-		if (!view.notices.empty() || !view.queue.empty())
-			title += L" (" + std::to_wstring(view.notices.size() + view.queue.size()) + L")";
+		if (waiting)
+			title += L" (" + std::to_wstring(waiting) + L")";
 		SetWindowTextW(ui.window, title.c_str());
 		SetWindowTextW(ui.gameLine, W(view.gameLine).c_str());
 		SetWindowTextW(ui.machineLine, W(view.machineLine).c_str());
@@ -914,6 +1014,9 @@ namespace
 		case WM_COMMAND:
 			OnCommand(LOWORD(wParam), HIWORD(wParam));
 			return 0;
+		case WM_SHOWWINDOW:
+			ui.broker->SetDialogVisible(wParam != FALSE);
+			break;
 		case WM_NOTIFY:
 		{
 			auto* header = (NMHDR*)lParam;
@@ -935,21 +1038,104 @@ namespace
 			return 0;
 		}
 		case WM_CLOSE:
-			if (ui.screenshots.empty() && MessageBoxW(window, L"Closing this window stops the broker. Leases are kept and picked up when it starts again.\n\nStop the broker?",
-				L"Agent Resource Broker", MB_YESNO | MB_ICONQUESTION) != IDYES)
-				return 0;
-			DestroyWindow(window);
+			// The broker keeps running in the tray; its menu stops it.
+			if (!ui.screenshots.empty())
+				DestroyWindow(window);
+			else
+			{
+				ShowWindow(window, SW_HIDE);
+				ui.broker->SetDialogVisible(false);
+			}
+			return 0;
+		case kTrayMessage:
+			switch (LOWORD(lParam))
+			{
+			case NIN_SELECT:
+			case NIN_KEYSELECT:
+			case WM_LBUTTONDBLCLK:
+				ShowWindowFromTray();
+				break;
+			case WM_CONTEXTMENU:
+				TrayMenu({ (short)LOWORD(wParam), (short)HIWORD(wParam) });	// version 4: the anchor point
+				break;
+			}
 			return 0;
 		case WM_DESTROY:
+		{
+			NOTIFYICONDATAW data{ sizeof(data) };
+			data.hWnd = window;
+			data.uID = kTrayId;
+			Shell_NotifyIconW(NIM_DELETE, &data);
 			ui.broker->SetDialogVisible(false);
 			PostQuitMessage(0);
+			return 0;
+		}
+		}
+		if (message == WM_QUERYENDSESSION)
+			return TRUE;
+		if (message == WM_ENDSESSION && wParam)
+		{
+			ui.broker->Stop();	// writes the state now
+			ExitProcess(0);	// a Restart Manager close may not end the process itself
+		}
+		if (message == ui.showMessage && message != 0)
+		{
+			ShowWindowFromTray();
+			return 0;
+		}
+		if (message == ui.taskbarCreated && message != 0 && ui.screenshots.empty())
+		{
+			UpdateTray(ui.trayAvailability, ui.trayCount, true);
 			return 0;
 		}
 		return DefWindowProcW(window, message, wParam, lParam);
 	}
 }
 
-void RunDialog(Broker& broker, const std::wstring& screenshotFolder)
+static std::wstring RunCommand()
+{
+	wchar_t exe[MAX_PATH * 2] = {};
+	GetModuleFileNameW(nullptr, exe, MAX_PATH * 2);
+	return L"\"" + std::wstring(exe) + L"\" --hidden";
+}
+
+bool StartsWithWindows()
+{
+	// Ticked only when the entry starts this exe: one left by a copy elsewhere is changed by ticking it again.
+	wchar_t value[MAX_PATH * 2] = {};
+	DWORD size = sizeof(value);
+	return RegGetValueW(HKEY_CURRENT_USER, kRunKey, kRunValue, RRF_RT_REG_SZ, nullptr, value, &size) == ERROR_SUCCESS
+		&& _wcsicmp(value, RunCommand().c_str()) == 0;
+}
+
+bool ShowRunningBroker()
+{
+	HWND other = FindWindowW(L"AgentBrokerWindow", nullptr);
+	return other && PostMessageW(other, RegisterWindowMessageW(kShowMessageName), 0, 0);
+}
+
+bool SetStartWithWindows(bool on)
+{
+	HKEY key = nullptr;
+	if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS)
+		return false;
+	LSTATUS status;
+	if (on)
+	{
+		std::wstring command = RunCommand();
+		status = RegSetValueExW(key, kRunValue, 0, REG_SZ, (const BYTE*)command.c_str(), (DWORD)((command.size() + 1) * sizeof(wchar_t)));
+	}
+	else
+	{
+		status = RegDeleteValueW(key, kRunValue);
+		if (status == ERROR_FILE_NOT_FOUND)
+			status = ERROR_SUCCESS;
+	}
+	RegCloseKey(key);
+	return status == ERROR_SUCCESS;
+}
+
+void RunDialog(Broker& broker, const std::wstring& screenshotFolder, bool hidden)
 {
 	SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 	CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -971,7 +1157,7 @@ void RunDialog(Broker& broker, const std::wstring& screenshotFolder)
 	windowClass.hInstance = GetModuleHandleW(nullptr);
 	windowClass.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
 	windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-	windowClass.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+	windowClass.hIcon = LoadIconW(windowClass.hInstance, MAKEINTRESOURCEW(kAppIcon));
 	windowClass.lpszClassName = L"AgentBrokerWindow";
 	RegisterClassW(&windowClass);
 
@@ -980,7 +1166,15 @@ void RunDialog(Broker& broker, const std::wstring& screenshotFolder)
 	RECT rect;
 	GetWindowRect(window, &rect);
 	SetWindowPos(window, nullptr, rect.left, rect.top, S(1180), S(700), SWP_NOZORDER);
-	ShowWindow(window, ui.screenshots.empty() ? SW_SHOW : SW_SHOWNOACTIVATE);
+	ui.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+	ui.showMessage = RegisterWindowMessageW(kShowMessageName);
+	if (ui.screenshots.empty())
+		UpdateTray(Availability::Free, 0, true);
+	if (!ui.screenshots.empty())
+		ShowWindow(window, SW_SHOWNOACTIVATE);
+	else if (!hidden)
+		ShowWindow(window, SW_SHOW);
+	ui.broker->SetDialogVisible(IsWindowVisible(window) != FALSE);
 	Refresh();
 	SetTimer(window, kRefreshTimer, 2000, nullptr);
 	if (!ui.screenshots.empty())

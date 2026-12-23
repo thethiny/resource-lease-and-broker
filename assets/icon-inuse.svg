@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- A hexagon cube folded from one band: the light fold enters from the upper left, turns at the centre and runs down the front edge. -->
+  <defs>
+    <linearGradient id="top" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5CC2FF"/><stop offset="1" stop-color="#2F7BFF"/></linearGradient>
+    <linearGradient id="topLeft" x1="1" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2F7BFF"/><stop offset="1" stop-color="#1F5EE6"/></linearGradient>
+    <linearGradient id="right" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3A8BFF"/><stop offset="1" stop-color="#1F5EE6"/></linearGradient>
+    <linearGradient id="deep" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1748C8"/><stop offset="1" stop-color="#0B3FB3"/></linearGradient>
+    <linearGradient id="left" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2F7BFF"/><stop offset="1" stop-color="#3D93FF"/></linearGradient>
+    <linearGradient id="band" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#9ADBFF"/><stop offset="1" stop-color="#5CC2FF"/></linearGradient>
+    <clipPath id="hex"><path d="M32 4L56.25 18V46L32 60L7.75 46V18Z" stroke="#000" stroke-width="5" stroke-linejoin="round"/><path d="M32 6.5L54 19.3V44.7L32 57.5L10 44.7V19.3Z"/></clipPath>
+    <linearGradient id="badge" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#F59E0B"/><stop offset="0.5" stop-color="#E9960A"/><stop offset="1" stop-color="#F59E0B"/></linearGradient>
+  </defs>
+  <g stroke-linejoin="round" clip-path="url(#hex)">
+    <!-- top face: light right half, deeper left half -->
+    <path d="M32 4L56.25 18L32 32Z" fill="url(#top)"/>
+    <path d="M32 4L32 32L7.75 18Z" fill="url(#topLeft)"/>
+    <!-- right face: mid above, deep below -->
+    <path d="M56.25 18L56.25 46L32 32Z" fill="url(#right)"/>
+    <path d="M32 32L56.25 46L32 60Z" fill="url(#deep)"/>
+    <!-- left face: mid, with the dark wedge pointing in -->
+    <path d="M7.75 18L32 32L32 60L7.75 46Z" fill="url(#left)"/>
+    <path d="M7.75 26.5L24 35.5L7.75 44.5Z" fill="#1748C8"/>
+    <!-- the fold: in from the upper left, round the centre, down the front edge -->
+    <path d="M7.75 18L30.5 31.1Q32 32 32 33.8L32 60L28.5 58V36.2Q28.5 35 27.4 34.4L7.75 23.2Z" fill="url(#band)"/>
+  </g>
+  <!-- Badge: An agent is using it: a lease runs, and a normal task still fits. -->
+  <circle cx="47" cy="47" r="14" fill="url(#badge)" stroke="#FFFFFF" stroke-width="3"/><path d="M42 40H52M42 54H52M43 40C43 44 47 45 47 47C47 49 43 50 43 54M51 40C51 44 47 45 47 47C47 49 51 50 51 54" fill="none" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
