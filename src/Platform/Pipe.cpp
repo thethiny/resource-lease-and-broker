@@ -1,6 +1,74 @@
 #include "Pipe.h"
 #include "../Core/Protocol.h"
+#include <sddl.h>
 #include <vector>
+
+#include <aclapi.h>
+
+std::wstring CurrentUserSid()
+{
+	static const std::wstring sid = []
+	{
+		std::wstring result;
+		HANDLE token = nullptr;
+		if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+		{
+			DWORD size = 0;
+			GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+			std::vector<BYTE> buffer(size ? size : 1);
+			LPWSTR text = nullptr;
+			if (size && GetTokenInformation(token, TokenUser, buffer.data(), size, &size) && ConvertSidToStringSidW(((TOKEN_USER*)buffer.data())->User.Sid, &text))
+			{
+				result = text;
+				LocalFree(text);
+			}
+			CloseHandle(token);
+		}
+		return result;
+	}();
+	return sid;
+}
+
+std::wstring DefaultPipeName()
+{
+	std::wstring sid = CurrentUserSid();
+	return sid.empty() ? std::wstring(kDefaultPipeName) : kDefaultPipeName + std::wstring(L"-") + sid;
+}
+
+PipeSecurity::PipeSecurity()
+{
+	// Owned by this user (only they, or an admin, can set that), open to this user and SYSTEM only.
+	std::wstring sid = CurrentUserSid();
+	if (!sid.empty())
+	{
+		std::wstring sddl = L"O:" + sid + L"D:P(A;;GA;;;" + sid + L")(A;;GA;;;SY)";
+		ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr);
+	}
+	attributes.nLength = sizeof(attributes);
+	attributes.lpSecurityDescriptor = descriptor;
+	attributes.bInheritHandle = FALSE;
+}
+
+PipeSecurity::~PipeSecurity()
+{
+	if (descriptor)
+		LocalFree(descriptor);
+}
+
+// The pipe's owner is this user: the broker sets it so; a program of another user can't.
+static bool OwnedByThisUser(HANDLE pipe)
+{
+	PSID owner = nullptr;
+	PSECURITY_DESCRIPTOR descriptor = nullptr;
+	if (GetSecurityInfo(pipe, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr, &descriptor) != ERROR_SUCCESS)
+		return false;
+	LPWSTR text = nullptr;
+	bool mine = owner && ConvertSidToStringSidW(owner, &text) && _wcsicmp(text, CurrentUserSid().c_str()) == 0;
+	if (text)
+		LocalFree(text);
+	LocalFree(descriptor);
+	return mine;
+}
 
 std::wstring PipeName()
 {
@@ -13,7 +81,7 @@ std::wstring PipeName()
 			name = L"\\\\.\\pipe\\" + name;
 		return name;
 	}
-	return kDefaultPipeName;
+	return DefaultPipeName();
 }
 
 bool ReadMessage(HANDLE pipe, std::string& message)
@@ -60,6 +128,12 @@ bool CallBroker(const std::wstring& pipeName, const std::string& request, const 
 	if (pipe == INVALID_HANDLE_VALUE)
 	{
 		error = "the broker didn't answer (error " + std::to_string(GetLastError()) + ").";
+		return false;
+	}
+	if (!OwnedByThisUser(pipe))
+	{
+		CloseHandle(pipe);
+		error = "the broker's connection is held by a program of another Windows user, so it wasn't used. Ask the owner.";
 		return false;
 	}
 

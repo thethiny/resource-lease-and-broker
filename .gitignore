@@ -3,3 +3,4 @@ out/
 .vs/
 internal/
 *.user
+__pycache__/

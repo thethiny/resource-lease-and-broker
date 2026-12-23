@@ -5,16 +5,23 @@
 #include "../Core/Pattern.h"
 #include "../Platform/WinSystem.h"
 #include "../Resources.h"
+#include "Setup.h"
+#include "Updater.h"
 #include <windows.h>
 #include <commctrl.h>
 #include <shellapi.h>
+#include <dwmapi.h>
+#include <psapi.h>
 #include <wincodec.h>
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
-#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+// Common Controls 6 is declared in App.manifest.
 
 namespace
 {
@@ -40,11 +47,13 @@ namespace
 
 	// Tray
 	constexpr UINT kTrayMessage = WM_APP + 1;
+	constexpr UINT kUpdateChecked = WM_APP + 2;	// wParam: the owner asked; lParam: GitHub was reached
+	constexpr UINT kUpdateApplied = WM_APP + 3;	// lParam: new std::wstring, why the update failed
+	constexpr UINT kUpdateCheckDue = WM_APP + 4;	// the daily check is due
 	constexpr UINT kTrayId = 1;
-	enum : int { kTrayOpen = 1000, kTrayAutostart, kTrayStop };
-	const wchar_t* const kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-	const wchar_t* const kRunValue = L"AgentResourceBroker";
-	const wchar_t* const kShowMessageName = L"AgentResourceBroker.Show";
+	enum : int { kTrayOpen = 1000, kTrayAutostart, kTrayUpdate, kTrayCheckUpdate, kTrayUninstall, kTrayExit };
+
+	Updater updater;
 	constexpr int kLimitColumns = 5;	// medium from, big from, free after small / medium / big
 
 	struct Ui
@@ -52,8 +61,10 @@ namespace
 		Broker*			broker = nullptr;
 		HWND			window = nullptr;
 		HWND			tabs = nullptr, gameLine = nullptr, machineLine = nullptr, gameButton = nullptr;
+		HWND			panel = nullptr;	// the resource panel on the right, drawn by PanelProc
 		HWND			pages[kPageCount] = {};
 		HFONT			font = nullptr;
+		HFONT			panelName = nullptr, panelValue = nullptr, panelSmall = nullptr, panelTitle = nullptr;
 		int				dpi = 96;
 		int				page = 0;
 
@@ -71,13 +82,23 @@ namespace
 
 		UINT			taskbarCreated = 0;	// Explorer restarted (or the DPI changed): the tray icon must be added again
 		UINT			showMessage = 0;	// a second start of the broker asks this one to show its window
+		UINT			exitMessage = 0;	// an install over this copy asks it to exit
+		int				modal = 0;			// boxes open now (Ask, the update offer)
+		bool			exiting = false;	// an install asked this broker to exit: the window is gone or going
 		bool			trayShown = false;	// what the tray icon shows now
 		Availability	trayAvailability = Availability::Free;
 		size_t			trayCount = 0;
+		std::wstring	trayTip;
 		ULONGLONG		trayRetryAt = 0;	// a failed add waits this long before the next try
+		Availability	titleAvailability = Availability::Free;	// the title bar's colour now
+		bool			titleColoured = false;
+		std::wstring	selfLine;		// the broker's own RAM and CPU, for the panel's foot
+		ULONGLONG		selfCpuTicks = 0, selfWallTicks = 0;
 	};
 
 	Ui ui;
+
+	int Ask(const std::wstring& text, UINT flags, const wchar_t* title = L"Agent Resource Broker");	// every box goes through it
 
 	int S(int value)
 	{
@@ -314,14 +335,14 @@ namespace
 			{
 				if (!ParseNumber(Text(ui.limits[r][c]), values[c]))
 				{
-					MessageBoxW(ui.window, (L"The " + W(ResourceName(r)) + L" row has a value that isn't a number.").c_str(), L"Limits", MB_ICONWARNING);
+					Ask((L"The " + W(ResourceName(r)) + L" row has a value that isn't a number.").c_str(), MB_ICONWARNING, L"Limits");
 					return;
 				}
 				values[c] *= UnitOf(r);
 			}
 			if (values[1] < values[0])
 			{
-				MessageBoxW(ui.window, (L"For " + W(ResourceName(r)) + L", \"big from\" can't be below \"medium from\".").c_str(), L"Limits", MB_ICONWARNING);
+				Ask((L"For " + W(ResourceName(r)) + L", \"big from\" can't be below \"medium from\".").c_str(), MB_ICONWARNING, L"Limits");
 				return;
 			}
 			config.limits[r] = { values[0], values[1], { values[2], values[3], values[4] } };
@@ -329,7 +350,7 @@ namespace
 		double leases = 0, big = 0;
 		if (!ParseNumber(Text(ui.familyLeases), leases) || !ParseNumber(Text(ui.familyBig), big) || leases < 1)
 		{
-			MessageBoxW(ui.window, L"The family limits must be whole numbers, at least 1 lease.", L"Limits", MB_ICONWARNING);
+			Ask(L"The family limits must be whole numbers, at least 1 lease.", MB_ICONWARNING, L"Limits");
 			return;
 		}
 		config.familyMaxLeases = (int)leases;
@@ -340,12 +361,55 @@ namespace
 	}
 
 	void Refresh();
+	void ColourTitleBar(Availability availability);
 
-	// The tray icon: the cube with the badge for how free the PC is (LeaseBook judges it), and in its tooltip that
-	// state and how many things wait for the owner.
-	void UpdateTray(Availability availability, size_t count, bool add)
+	// The broker's own cost, shown at the panel's foot: its private memory, and its CPU since the last refresh (as
+	// Task Manager counts it: a share of the whole PC).
+	void MeasureSelf()
 	{
-		if (!add && ui.trayShown && availability == ui.trayAvailability && count == ui.trayCount)
+		PROCESS_MEMORY_COUNTERS_EX memory{};
+		memory.cb = sizeof(memory);
+		GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&memory, sizeof(memory));
+		FILETIME created, exited, kernel, user, now;
+		GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+		GetSystemTimeAsFileTime(&now);
+		auto ticks = [](const FILETIME& time) { return ((ULONGLONG)time.dwHighDateTime << 32) | time.dwLowDateTime; };
+		ULONGLONG cpu = ticks(kernel) + ticks(user), wall = ticks(now);
+		double percent = 0;
+		if (ui.selfWallTicks && wall > ui.selfWallTicks)
+			percent = (double)(cpu - ui.selfCpuTicks) / (double)(wall - ui.selfWallTicks) / GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) * 100;
+		ui.selfCpuTicks = cpu;
+		ui.selfWallTicks = wall;
+		wchar_t text[96];
+		swprintf_s(text, L"This app: %.1f MB RAM · %.2f %% CPU", memory.PrivateUsage / 1048576.0, percent);
+		ui.selfLine = text;
+	}
+
+	// The tooltip: the state, how busy each resource is (marked where an agent uses it), and the broker's own cost.
+	std::wstring TrayTip(const BookView& view, size_t waiting)
+	{
+		std::wstring tip = W(AvailabilityText(view.availability))
+			+ (waiting ? L" (" + std::to_wstring(waiting) + L" waiting for you)" : std::wstring());
+		std::wstring line;
+		for (const auto& row : view.resources)
+		{
+			if (!line.empty())
+				line += L" · ";
+			line += W(row.name) + L" " + (row.known ? std::to_wstring((int)(row.used * 100 + 0.5)) + L"%" : std::wstring(L"–"));
+			if (row.shade == BookView::ResourceRow::AgentUsing)
+				line += L"*";
+		}
+		if (!line.empty())
+			tip += L'\n' + line + (line.find(L'*') != std::wstring::npos ? L"  (* agents)" : L"");
+		// The shell shows at most 127 characters: the broker's own cost only when it fits.
+		std::wstring self = L'\n' + ui.selfLine;
+		return tip.size() + self.size() <= 127 ? tip + self : tip;
+	}
+
+	// The tray icon: the cube with the badge for how free the PC is (LeaseBook judges it), and the tooltip above.
+	void UpdateTray(Availability availability, size_t count, bool add, const std::wstring& tip = L"")
+	{
+		if (!add && ui.trayShown && availability == ui.trayAvailability && count == ui.trayCount && tip == ui.trayTip)
 			return;
 		if (!add && !ui.trayShown && GetTickCount64() < ui.trayRetryAt)
 			return;
@@ -353,13 +417,15 @@ namespace
 		NOTIFYICONDATAW data{ sizeof(data) };
 		data.hWnd = ui.window;
 		data.uID = kTrayId;
-		data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
+		// The icon only when the state changed (the tooltip changes every refresh; reloading the icon each time is waste).
+		bool newIcon = add || !ui.trayShown || availability != ui.trayAvailability;
+		data.uFlags = (newIcon ? NIF_ICON : 0) | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
 		data.uCallbackMessage = kTrayMessage;
-		data.hIcon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(kIcons[(int)availability]), IMAGE_ICON,
-			GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()), GetSystemMetricsForDpi(SM_CYSMICON, GetDpiForSystem()), 0);
-		std::wstring tip = L"Agent Resource Broker: " + W(AvailabilityText(availability))
-			+ (count ? L" (" + std::to_wstring(count) + L" waiting for you)" : std::wstring());
-		wcsncpy_s(data.szTip, tip.c_str(), _TRUNCATE);
+		if (newIcon)
+			data.hIcon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(kIcons[(int)availability]), IMAGE_ICON,
+				GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()), GetSystemMetricsForDpi(SM_CYSMICON, GetDpiForSystem()), 0);
+		std::wstring text = tip.empty() ? L"Agent Resource Broker: " + W(AvailabilityText(availability)) : tip;
+		wcsncpy_s(data.szTip, text.c_str(), _TRUNCATE);
 		// At logon the shell can time out an add without a TaskbarCreated to follow, and a DPI change sends
 		// TaskbarCreated for an icon that still exists: a failed modify adds, a failed add is tried at the next refresh.
 		bool shown = !add && Shell_NotifyIconW(NIM_MODIFY, &data);
@@ -378,6 +444,7 @@ namespace
 			ui.trayRetryAt = GetTickCount64() + 30000;
 		ui.trayAvailability = availability;
 		ui.trayCount = count;
+		ui.trayTip = tip;
 	}
 
 	void ShowWindowFromTray()
@@ -388,20 +455,195 @@ namespace
 		Refresh();
 	}
 
+	// A box or dialog the owner answers. An install asking this broker to exit meanwhile isn't kept waiting: the
+	// window goes at once (taking an owned box with it), ui.exiting is set, and every caller of a box checks it
+	// before acting on the answer, so a half-made choice (e.g. "keep settings?") is never acted on.
+	int Ask(const std::wstring& text, UINT flags, const wchar_t* title)
+	{
+		ui.modal++;
+		int answer = MessageBoxW(ui.window, text.c_str(), title, flags);
+		ui.modal--;
+		return answer;
+	}
+
+	// While a box is open, the tray and update events bring that box forward instead of opening another one on top.
+	bool BusyWithABox()
+	{
+		if (ui.modal == 0)
+			return false;
+		HWND box = GetLastActivePopup(ui.window);
+		if (box && box != ui.window)
+			SetForegroundWindow(box);
+		return true;
+	}
+
 	void StopBroker()
 	{
-		if (MessageBoxW(ui.window, L"Stop the broker? Agents can't get leases until it runs again. Leases are kept and picked up when it starts.",
-			L"Agent Resource Broker", MB_YESNO | MB_ICONQUESTION) == IDYES)
+		int answer = Ask(L"Exit? Agents can't get leases until the broker runs again. Leases are kept and picked up when it starts.", MB_YESNO | MB_ICONQUESTION);
+		if (ui.exiting)
+			return;
+		if (answer == IDYES)
 			DestroyWindow(ui.window);
+	}
+
+	void UninstallFromTray()
+	{
+		int answer = Ask(L"Uninstall the broker? It's taken off your PATH and Start with Windows, its programs are removed, and it exits.", MB_YESNO | MB_ICONQUESTION);
+		if (ui.exiting || answer != IDYES)
+			return;
+		answer = Ask(L"Keep your settings (watch list, limits) for a later install?", MB_YESNO | MB_ICONQUESTION);
+		if (ui.exiting)
+			return;
+		std::wstring note;
+		std::wstring problem = Uninstall(answer == IDYES, true, &note);
+		if (!problem.empty() || !note.empty())
+			Ask(problem.empty() ? note : problem, MB_OK | (problem.empty() ? MB_ICONINFORMATION : MB_ICONWARNING));
+		if (ui.exiting || !problem.empty())
+			return;
+		DestroyWindow(ui.window);	// the removal runs once this has exited
+	}
+
+	// Updates (the Updater owns them; this only shows them). One check or one update at a time (updateBusy).
+
+	std::atomic<bool> updateBusy{ false };
+
+	void ShowUpdateBalloon(const Release& release)
+	{
+		NOTIFYICONDATAW data{ sizeof(data) };
+		data.hWnd = ui.window;
+		data.uID = kTrayId;
+		data.uFlags = NIF_INFO;
+		data.dwInfoFlags = NIIF_INFO;
+		wcsncpy_s(data.szInfoTitle, L"Update available", _TRUNCATE);
+		wcsncpy_s(data.szInfo, (L"Version " + W(release.version) + L" of the broker is out. Click here to see it.").c_str(), _TRUNCATE);
+		Shell_NotifyIconW(NIM_MODIFY, &data);
+	}
+
+	// The download runs off the window's thread (it can take a while); kUpdateApplied brings back what went wrong.
+	void StartUpdate(const Release& release)
+	{
+		bool expected = false;
+		if (!updateBusy.compare_exchange_strong(expected, true))
+		{
+			Ask(L"The broker is checking for updates right now. Try again in a moment.", MB_OK | MB_ICONINFORMATION);
+			return;
+		}
+		HWND window = ui.window;
+		bool startWithWindows = InstalledStartsWithWindows();
+		std::thread([window, release, startWithWindows]
+		{
+			std::wstring problem = updater.Apply(release, startWithWindows);
+			updateBusy = false;
+			// Success: the new installer asks this broker to exit, and starts the new one.
+			if (!problem.empty())
+				PostMessageW(window, kUpdateApplied, 0, (LPARAM)new std::wstring(problem));
+		}).detach();
+	}
+
+	void OfferUpdate()
+	{
+		auto release = updater.Available();
+		if (!release || BusyWithABox() || updateBusy)
+			return;
+		bool installed = IsInstalledCopy();
+		std::wstring version = W(release->version);
+		std::wstring update = installed ? L"Update now\nDownloads version " + version + L"; the broker restarts and keeps its leases."
+			: L"Open the download page\nThis copy runs portable: download the new version and run it.";
+		TASKDIALOG_BUTTON buttons[] =
+		{
+			{ 100, update.c_str() },
+			{ 101, L"Remind me tomorrow" },
+			{ 102, L"Remind me in 7 days" },
+			{ 103, L"Never\nNo more update reminders. \"Check for updates\" in the tray menu still works." },
+		};
+		std::wstring heading = L"Version " + version + L" is available";
+		std::wstring current = L"You have version " + W(Updater::CurrentVersion()) + L".";
+		TASKDIALOGCONFIG config{ sizeof(config) };
+		config.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+		config.hwndParent = ui.window;
+		config.hInstance = GetModuleHandleW(nullptr);
+		config.pszWindowTitle = L"Agent Resource Broker";
+		config.pszMainIcon = MAKEINTRESOURCEW(kAppIcon);
+		config.pszMainInstruction = heading.c_str();
+		config.pszContent = current.c_str();
+		config.pButtons = buttons;
+		config.cButtons = ARRAYSIZE(buttons);
+		config.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+		int chosen = 0;
+		ui.modal++;
+		HRESULT shown = TaskDialogIndirect(&config, &chosen, nullptr, nullptr);
+		ui.modal--;
+		if (ui.exiting || FAILED(shown))
+			return;
+		if (chosen == 101)
+			updater.RemindIn(kRemindTomorrow);
+		else if (chosen == 102)
+			updater.RemindIn(kRemindWeek);
+		else if (chosen == 103)
+			updater.Never();
+		else if (chosen == 100 && !installed)
+			ShellExecuteW(nullptr, L"open", W(release->page).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+		else if (chosen == 100)
+			StartUpdate(*release);
+	}
+
+	// A check off the window's thread (the network can take a while), answered by kUpdateChecked. The owner's own
+	// check (the tray) and the daily one share updateBusy, so two never run at once.
+	void CheckForUpdates(bool byOwner)
+	{
+		bool expected = false;
+		if (!updateBusy.compare_exchange_strong(expected, true))
+			return;
+		HWND window = ui.window;
+		std::thread([window, byOwner]
+		{
+			std::string error;
+			bool reached = updater.Check(error).has_value();
+			updateBusy = false;
+			PostMessageW(window, kUpdateChecked, byOwner, reached);
+		}).detach();
+	}
+
+	void UpdateChecked(bool byOwner, bool reached)
+	{
+		auto release = updater.Available();
+		if (release && byOwner)
+			OfferUpdate();
+		else if (release)
+		{
+			// The daily check: a notice, and the next one tomorrow if it's ignored (picking a reminder or Never in the
+			// offer replaces that).
+			if (!BusyWithABox())
+				ShowUpdateBalloon(*release);
+			updater.RemindIn(kRemindTomorrow);
+		}
+		else if (byOwner && !BusyWithABox())
+			Ask(reached ? L"You have the latest version (" + W(Updater::CurrentVersion()) + L")."
+				: L"Couldn't check for updates. Check your connection and try again later.", MB_OK | MB_ICONINFORMATION);
+	}
+
+	void UpdateApplied(std::wstring* problem)
+	{
+		if (!ui.exiting && !BusyWithABox())
+			Ask(*problem, MB_OK | MB_ICONWARNING);
+		delete problem;
 	}
 
 	void TrayMenu(POINT at)
 	{
+		if (BusyWithABox())
+			return;
 		HMENU menu = CreatePopupMenu();
 		AppendMenuW(menu, MF_STRING, kTrayOpen, L"Open");
 		AppendMenuW(menu, MF_STRING | (StartsWithWindows() ? MF_CHECKED : 0), kTrayAutostart, L"Start with Windows");
 		AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-		AppendMenuW(menu, MF_STRING, kTrayStop, L"Stop the broker");
+		auto release = updater.Available();
+		if (release)
+			AppendMenuW(menu, MF_STRING, kTrayUpdate, (L"Update to " + W(release->version) + L"...").c_str());
+		AppendMenuW(menu, MF_STRING, kTrayCheckUpdate, L"Check for updates");
+		if (IsInstalledCopy())	// greyed out, with the reason, while an update downloads (it would install over the removal)
+			AppendMenuW(menu, MF_STRING | (updateBusy ? MF_GRAYED : 0), kTrayUninstall, updateBusy ? L"Uninstall... (an update is downloading)" : L"Uninstall...");
+		AppendMenuW(menu, MF_STRING, kTrayExit, L"Exit");
 		SetMenuDefaultItem(menu, kTrayOpen, FALSE);
 		SetForegroundWindow(ui.window);	// so the menu closes when the owner clicks elsewhere
 		int chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, ui.window, nullptr);
@@ -410,8 +652,14 @@ namespace
 		if (chosen == kTrayOpen)
 			ShowWindowFromTray();
 		else if (chosen == kTrayAutostart && !SetStartWithWindows(!StartsWithWindows()))
-			MessageBoxW(ui.window, L"Couldn't change \"Start with Windows\".", L"Agent Resource Broker", MB_OK | MB_ICONWARNING);
-		else if (chosen == kTrayStop)
+			Ask(L"Couldn't change \"Start with Windows\".", MB_OK | MB_ICONWARNING, L"Agent Resource Broker");
+		else if (chosen == kTrayUpdate)
+			OfferUpdate();
+		else if (chosen == kTrayCheckUpdate)
+			CheckForUpdates(true);
+		else if (chosen == kTrayUninstall)
+			UninstallFromTray();
+		else if (chosen == kTrayExit)
 			StopBroker();
 	}
 
@@ -421,8 +669,9 @@ namespace
 		const BookView& view = ui.view;
 
 		size_t waiting = view.notices.size() + view.queue.size();
+		MeasureSelf();
 		if (ui.screenshots.empty())
-			UpdateTray(view.availability, waiting, false);
+			UpdateTray(view.availability, waiting, false, TrayTip(view, waiting));
 		// Hidden in the tray: only the icon needs to be current.
 		if ((!IsWindowVisible(ui.window) || IsIconic(ui.window)) && ui.screenshots.empty())
 			return;
@@ -433,6 +682,13 @@ namespace
 		SetWindowTextW(ui.window, title.c_str());
 		SetWindowTextW(ui.gameLine, W(view.gameLine).c_str());
 		SetWindowTextW(ui.machineLine, W(view.machineLine).c_str());
+		InvalidateRect(ui.panel, nullptr, FALSE);
+		if (view.availability != ui.titleAvailability || !ui.titleColoured)
+		{
+			ColourTitleBar(view.availability);
+			ui.titleAvailability = view.availability;
+			ui.titleColoured = true;
+		}
 		SetWindowTextW(ui.gameButton, view.gameManual ? L"Switch game mode off" : L"Switch game mode on");
 
 		std::vector<std::vector<std::wstring>> rows;
@@ -616,12 +872,14 @@ namespace
 		GetClientRect(ui.window, &client);
 		int width = client.right, height = client.bottom, pad = S(8), button = S(28);
 		int buttonWidth = S(170);
-		Place(ui.gameLine, pad, pad, width - buttonWidth - 3 * pad, S(20));
-		Place(ui.machineLine, pad, pad + S(22), width - buttonWidth - 3 * pad, S(20));
-		Place(ui.gameButton, width - buttonWidth - pad, pad + S(6), buttonWidth, button);
-		int top = pad + S(48);
-		Place(ui.tabs, pad, top, width - 2 * pad, height - top - pad);
-		RECT area = { 0, 0, width - 2 * pad, height - top - pad };
+		int panelWidth = S(300);
+		int main = width - panelWidth;	// the tabs and the header on the left, the resource panel on the right
+		Place(ui.panel, main, 0, panelWidth, height);
+		Place(ui.gameLine, pad, pad + S(6), main - buttonWidth - 3 * pad, S(20));
+		Place(ui.gameButton, main - buttonWidth - pad, pad, buttonWidth, button);
+		int top = pad + S(40);
+		Place(ui.tabs, pad, top, main - 2 * pad, height - top - pad);
+		RECT area = { 0, 0, main - 2 * pad, height - top - pad };
 		TabCtrl_AdjustRect(ui.tabs, FALSE, &area);
 		for (int p = 0; p < kPageCount; p++)
 		{
@@ -748,7 +1006,7 @@ namespace
 			else if (id == kEnd)
 			{
 				std::wstring question = L"End the work of lease " + std::to_wstring(lease) + L"? Its programs are stopped; the lease stays until it's released.";
-				if (MessageBoxW(ui.window, question.c_str(), L"End work", MB_YESNO | MB_ICONWARNING) == IDYES)
+				if (Ask(question.c_str(), MB_YESNO | MB_ICONWARNING, L"End work") == IDYES)
 					ui.broker->OwnerEndWork(lease);
 			}
 			else
@@ -790,7 +1048,7 @@ namespace
 			WatchEntry entry = EntryFromFields();
 			if (entry.name.empty() || entry.patterns.empty())
 			{
-				MessageBoxW(ui.window, L"Give the entry a name and at least one pattern, e.g. MyGame and MyGame*.", L"Watch list", MB_ICONWARNING);
+				Ask(L"Give the entry a name and at least one pattern, e.g. MyGame and MyGame*.", MB_ICONWARNING, L"Watch list");
 				return;
 			}
 			Config config = view.config;
@@ -809,7 +1067,7 @@ namespace
 			if (selected < 0 || selected >= (int64_t)config.watchList.size())
 				return;
 			std::wstring question = L"Remove " + W(config.watchList[(size_t)selected].name) + L" from the watch list?";
-			if (MessageBoxW(ui.window, question.c_str(), L"Watch list", MB_YESNO | MB_ICONQUESTION) != IDYES)
+			if (Ask(question.c_str(), MB_YESNO | MB_ICONQUESTION, L"Watch list") != IDYES)
 				return;
 			config.watchList.erase(config.watchList.begin() + (size_t)selected);
 			ApplyConfig(config);
@@ -878,6 +1136,134 @@ namespace
 		return DefWindowProcW(window, message, wParam, lParam);
 	}
 
+	// The resource panel: per resource a bar of the PC's total use, the agents' share in a lighter tint, coloured blue
+	// (no agent uses it), orange (an agent does) or red (agents can't get more now). Drawn only when the window shows.
+	COLORREF Mix(COLORREF a, COLORREF b, double t)
+	{
+		return RGB((int)(GetRValue(a) + (GetRValue(b) - GetRValue(a)) * t), (int)(GetGValue(a) + (GetGValue(b) - GetGValue(a)) * t),
+			(int)(GetBValue(a) + (GetBValue(b) - GetBValue(a)) * t));
+	}
+
+	// A soft vertical gradient like the icon badges: full colour at the edges, 5 % darker through the middle.
+	void FillSoft(HDC dc, RECT box, COLORREF colour)
+	{
+		if (box.right <= box.left || box.bottom <= box.top)
+			return;
+		COLORREF middle = Mix(colour, RGB(0, 0, 0), 0.05);
+		int mid = (box.top + box.bottom) / 2;
+		TRIVERTEX v[4] =
+		{
+			{ box.left, box.top, (COLOR16)(GetRValue(colour) << 8), (COLOR16)(GetGValue(colour) << 8), (COLOR16)(GetBValue(colour) << 8), 0 },
+			{ box.right, mid, (COLOR16)(GetRValue(middle) << 8), (COLOR16)(GetGValue(middle) << 8), (COLOR16)(GetBValue(middle) << 8), 0 },
+			{ box.left, mid, (COLOR16)(GetRValue(middle) << 8), (COLOR16)(GetGValue(middle) << 8), (COLOR16)(GetBValue(middle) << 8), 0 },
+			{ box.right, box.bottom, (COLOR16)(GetRValue(colour) << 8), (COLOR16)(GetGValue(colour) << 8), (COLOR16)(GetBValue(colour) << 8), 0 },
+		};
+		GRADIENT_RECT parts[2] = { { 0, 1 }, { 2, 3 } };
+		GradientFill(dc, v, 4, parts, 2, GRADIENT_FILL_RECT_V);
+	}
+
+	void PaintPanel(HDC dc, RECT area)
+	{
+		static const COLORREF kShade[] = { RGB(0x25, 0x63, 0xEB), RGB(0xF5, 0x9E, 0x0B), RGB(0xDC, 0x26, 0x26) };
+		static const int kIcons[] = { kAppIcon, kIconInUse, kIconFull, kIconLow };
+		const COLORREF ink = RGB(0x11, 0x18, 0x27), muted = RGB(0x6B, 0x72, 0x80), track = RGB(0xEC, 0xEE, 0xF2);
+
+		HBRUSH background = CreateSolidBrush(RGB(0xFA, 0xFB, 0xFC));
+		FillRect(dc, &area, background);
+		DeleteObject(background);
+		SetBkMode(dc, TRANSPARENT);
+		HGDIOBJ oldFont = SelectObject(dc, ui.panelTitle);
+
+		int pad = S(20), x = area.left + pad, width = area.right - area.left - 2 * pad, y = area.top + S(18);
+		const BookView& view = ui.view;
+
+		// How free the PC is: the tray's badge and its words.
+		int icon = S(36);
+		HICON badge = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(kIcons[(int)view.availability]), IMAGE_ICON, icon, icon, 0);
+		if (badge)
+		{
+			DrawIconEx(dc, x, y, badge, icon, icon, 0, nullptr, DI_NORMAL);
+			DestroyIcon(badge);
+		}
+		std::wstring state = W(AvailabilityText(view.availability));
+		if (!state.empty())
+			state[0] = (wchar_t)towupper(state[0]);
+		SetTextColor(dc, ink);
+		RECT stateBox = { x + icon + S(12), y, x + width, y + icon };
+		DrawTextW(dc, state.c_str(), -1, &stateBox, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+		y += icon + S(26);
+
+		int barHeight = S(10), radius = barHeight;
+		for (const auto& row : view.resources)
+		{
+			COLORREF colour = kShade[(int)row.shade];
+			SelectObject(dc, ui.panelName);
+			SetTextColor(dc, ink);
+			RECT line = { x, y, x + width, y + S(22) };
+			DrawTextW(dc, W(row.name).c_str(), -1, &line, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX);
+			SelectObject(dc, ui.panelValue);
+			SetTextColor(dc, muted);
+			DrawTextW(dc, W(row.amount).c_str(), -1, &line, DT_SINGLELINE | DT_RIGHT | DT_VCENTER | DT_NOPREFIX);
+			y += S(26);
+
+			// A rounded track; the PC's use in the shade's colour, the agents' share in a lighter tint of it.
+			RECT bar = { x, y, x + width, y + barHeight };
+			HRGN round = CreateRoundRectRgn(bar.left, bar.top, bar.right + 1, bar.bottom + 1, radius, radius);
+			SelectClipRgn(dc, round);
+			HBRUSH trackBrush = CreateSolidBrush(track);
+			FillRect(dc, &bar, trackBrush);
+			DeleteObject(trackBrush);
+			if (row.known)
+			{
+				int usedRight = bar.left + (int)(row.used * width + 0.5);
+				int agentsLeft = usedRight - (int)(row.agentsUsed * width + 0.5);
+				FillSoft(dc, { bar.left, bar.top, agentsLeft, bar.bottom }, colour);
+				FillSoft(dc, { agentsLeft, bar.top, usedRight, bar.bottom }, Mix(colour, RGB(255, 255, 255), 0.5));
+			}
+			SelectClipRgn(dc, nullptr);
+			DeleteObject(round);
+			y += barHeight + S(8);
+
+			SelectObject(dc, ui.panelSmall);
+			SetTextColor(dc, muted);
+			RECT agentsBox = { x, y, x + width, y + S(20) };
+			DrawTextW(dc, W(row.agents).c_str(), -1, &agentsBox, DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+			y += S(20) + S(18);
+		}
+
+		// The broker's own cost, at the foot.
+		SelectObject(dc, ui.panelSmall);
+		SetTextColor(dc, muted);
+		RECT self = { x, area.bottom - S(18) - S(16), x + width, area.bottom - S(16) };
+		DrawTextW(dc, ui.selfLine.c_str(), -1, &self, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX);
+		SelectObject(dc, oldFont);
+	}
+
+	LRESULT CALLBACK PanelProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+	{
+		if (message == WM_PAINT)
+		{
+			PAINTSTRUCT paint;
+			HDC dc = BeginPaint(window, &paint);
+			RECT area;
+			GetClientRect(window, &area);
+			// Drawn off screen and copied in one go: no flicker on the 2 s refresh.
+			HDC memory = CreateCompatibleDC(dc);
+			HBITMAP bitmap = CreateCompatibleBitmap(dc, area.right, area.bottom);
+			HGDIOBJ old = SelectObject(memory, bitmap);
+			PaintPanel(memory, area);
+			BitBlt(dc, 0, 0, area.right, area.bottom, memory, 0, 0, SRCCOPY);
+			SelectObject(memory, old);
+			DeleteObject(bitmap);
+			DeleteDC(memory);
+			EndPaint(window, &paint);
+			return 0;
+		}
+		if (message == WM_ERASEBKGND)
+			return 1;
+		return DefWindowProcW(window, message, wParam, lParam);
+	}
+
 	HWND MakePage()
 	{
 		return CreateWindowExW(WS_EX_CONTROLPARENT, L"AgentBrokerPage", L"", WS_CHILD | WS_CLIPCHILDREN, 0, 0, 10, 10, ui.window, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -888,6 +1274,8 @@ namespace
 		ui.gameLine = Label(L"", ui.window, kGameLine);
 		ui.machineLine = Label(L"", ui.window, kMachineLine);
 		ui.gameButton = Button(L"Switch game mode on", ui.window, kGameButton);
+		ui.panel = CreateWindowExW(0, L"AgentBrokerPanel", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, ui.window, nullptr, GetModuleHandleW(nullptr), nullptr);
+		ShowWindow(ui.machineLine, SW_HIDE);	// the panel shows it now
 		ui.tabs = Make(WC_TABCONTROLW, L"", WS_CLIPSIBLINGS, ui.window, kTabs);
 		for (int p = 0; p < kPageCount; p++)
 		{
@@ -960,13 +1348,47 @@ namespace
 		ui.log = Make(WC_LISTBOXW, L"", WS_VSCROLL | WS_BORDER | LBS_NOINTEGRALHEIGHT | LBS_NOSEL, page, kLog);
 	}
 
-	void MakeFont()
+	// Windows 11's own UI face (Segoe UI Variable) where it exists, else the system's message font (Segoe UI).
+	HFONT UiFont(int points, int weight, bool display = false)
 	{
 		NONCLIENTMETRICSW metrics{ sizeof(metrics) };
 		SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, ui.dpi);
-		if (ui.font)
-			DeleteObject(ui.font);
-		ui.font = CreateFontIndirectW(&metrics.lfMessageFont);
+		LOGFONTW spec = metrics.lfMessageFont;
+		spec.lfHeight = -MulDiv(points, ui.dpi, 72);
+		spec.lfWeight = weight;
+		spec.lfQuality = CLEARTYPE_QUALITY;
+		const wchar_t* face = display ? L"Segoe UI Variable Display" : L"Segoe UI Variable Text";
+		HDC screen = GetDC(nullptr);
+		bool found = false;
+		LOGFONTW probe{};
+		wcscpy_s(probe.lfFaceName, face);
+		probe.lfCharSet = DEFAULT_CHARSET;
+		EnumFontFamiliesExW(screen, &probe, [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM found) -> int { *(bool*)found = true; return 0; }, (LPARAM)&found, 0);
+		ReleaseDC(nullptr, screen);
+		if (found)
+			wcscpy_s(spec.lfFaceName, face);
+		return CreateFontIndirectW(&spec);
+	}
+
+	void MakeFont()
+	{
+		for (HFONT* font : { &ui.font, &ui.panelName, &ui.panelValue, &ui.panelSmall, &ui.panelTitle })
+			if (*font)
+				DeleteObject(*font);
+		ui.font = UiFont(9, FW_NORMAL);
+		ui.panelName = UiFont(10, FW_SEMIBOLD);
+		ui.panelValue = UiFont(10, FW_NORMAL);
+		ui.panelSmall = UiFont(9, FW_NORMAL);
+		ui.panelTitle = UiFont(15, FW_SEMIBOLD, true);
+	}
+
+	// The title bar in the state's colour (Windows 11; older Windows keeps its own).
+	void ColourTitleBar(Availability availability)
+	{
+		static const COLORREF kBar[] = { RGB(0x25, 0x63, 0xEB), RGB(0xF5, 0x9E, 0x0B), RGB(0xDC, 0x26, 0x26), RGB(0x99, 0x1B, 0x1B) };
+		COLORREF caption = kBar[(int)availability], text = RGB(0xFF, 0xFF, 0xFF);
+		DwmSetWindowAttribute(ui.window, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
+		DwmSetWindowAttribute(ui.window, 36 /* DWMWA_TEXT_COLOR */, &text, sizeof(text));
 	}
 
 	LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -987,7 +1409,7 @@ namespace
 		case WM_GETMINMAXINFO:
 		{
 			auto* info = (MINMAXINFO*)lParam;
-			info->ptMinTrackSize = { S(760), S(480) };
+			info->ptMinTrackSize = { S(1000), S(520) };	// room for the resource panel
 			return 0;
 		}
 		case WM_DPICHANGED:
@@ -1058,7 +1480,20 @@ namespace
 			case WM_CONTEXTMENU:
 				TrayMenu({ (short)LOWORD(wParam), (short)HIWORD(wParam) });	// version 4: the anchor point
 				break;
+			case NIN_BALLOONUSERCLICK:
+				OfferUpdate();	// (it brings an open box forward instead)
+				break;
 			}
+			return 0;
+		case kUpdateChecked:
+			UpdateChecked(wParam != 0, lParam != 0);
+			return 0;
+		case kUpdateApplied:
+			UpdateApplied((std::wstring*)lParam);
+			return 0;
+		case kUpdateCheckDue:
+			if (ui.modal == 0)	// not under an open box (the owner may be about to click Update now): next hour
+				CheckForUpdates(false);
 			return 0;
 		case WM_DESTROY:
 		{
@@ -1083,6 +1518,13 @@ namespace
 			ShowWindowFromTray();
 			return 0;
 		}
+		if (message == ui.exitMessage && message != 0)
+		{
+			// An update installs over this copy: it saves and exits without asking, at once (see Ask).
+			ui.exiting = true;
+			DestroyWindow(window);
+			return 0;
+		}
 		if (message == ui.taskbarCreated && message != 0 && ui.screenshots.empty())
 		{
 			UpdateTray(ui.trayAvailability, ui.trayCount, true);
@@ -1090,49 +1532,6 @@ namespace
 		}
 		return DefWindowProcW(window, message, wParam, lParam);
 	}
-}
-
-static std::wstring RunCommand()
-{
-	wchar_t exe[MAX_PATH * 2] = {};
-	GetModuleFileNameW(nullptr, exe, MAX_PATH * 2);
-	return L"\"" + std::wstring(exe) + L"\" --hidden";
-}
-
-bool StartsWithWindows()
-{
-	// Ticked only when the entry starts this exe: one left by a copy elsewhere is changed by ticking it again.
-	wchar_t value[MAX_PATH * 2] = {};
-	DWORD size = sizeof(value);
-	return RegGetValueW(HKEY_CURRENT_USER, kRunKey, kRunValue, RRF_RT_REG_SZ, nullptr, value, &size) == ERROR_SUCCESS
-		&& _wcsicmp(value, RunCommand().c_str()) == 0;
-}
-
-bool ShowRunningBroker()
-{
-	HWND other = FindWindowW(L"AgentBrokerWindow", nullptr);
-	return other && PostMessageW(other, RegisterWindowMessageW(kShowMessageName), 0, 0);
-}
-
-bool SetStartWithWindows(bool on)
-{
-	HKEY key = nullptr;
-	if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS)
-		return false;
-	LSTATUS status;
-	if (on)
-	{
-		std::wstring command = RunCommand();
-		status = RegSetValueExW(key, kRunValue, 0, REG_SZ, (const BYTE*)command.c_str(), (DWORD)((command.size() + 1) * sizeof(wchar_t)));
-	}
-	else
-	{
-		status = RegDeleteValueW(key, kRunValue);
-		if (status == ERROR_FILE_NOT_FOUND)
-			status = ERROR_SUCCESS;
-	}
-	RegCloseKey(key);
-	return status == ERROR_SUCCESS;
 }
 
 void RunDialog(Broker& broker, const std::wstring& screenshotFolder, bool hidden)
@@ -1152,22 +1551,38 @@ void RunDialog(Broker& broker, const std::wstring& screenshotFolder, bool hidden
 	pageClass.lpszClassName = L"AgentBrokerPage";
 	RegisterClassW(&pageClass);
 
+	WNDCLASSW panelClass{};
+	panelClass.lpfnWndProc = PanelProc;
+	panelClass.hInstance = GetModuleHandleW(nullptr);
+	panelClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+	panelClass.lpszClassName = L"AgentBrokerPanel";
+	RegisterClassW(&panelClass);
+
 	WNDCLASSW windowClass{};
 	windowClass.lpfnWndProc = WindowProc;
 	windowClass.hInstance = GetModuleHandleW(nullptr);
 	windowClass.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
 	windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
 	windowClass.hIcon = LoadIconW(windowClass.hInstance, MAKEINTRESOURCEW(kAppIcon));
-	windowClass.lpszClassName = L"AgentBrokerWindow";
+	std::wstring className = BrokerWindowClass();
+	windowClass.lpszClassName = className.c_str();
 	RegisterClassW(&windowClass);
 
-	HWND window = CreateWindowExW(WS_EX_CONTROLPARENT, L"AgentBrokerWindow", L"Agent Resource Broker", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+	HWND window = CreateWindowExW(WS_EX_CONTROLPARENT, className.c_str(), L"Agent Resource Broker", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
 		CW_USEDEFAULT, CW_USEDEFAULT, 1100, 680, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
 	RECT rect;
 	GetWindowRect(window, &rect);
-	SetWindowPos(window, nullptr, rect.left, rect.top, S(1180), S(700), SWP_NOZORDER);
+	// The default size, kept inside the screen's work area (a 1366x768 screen at 125 % is smaller than it).
+	MONITORINFO monitor{ sizeof(monitor) };
+	GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
+	RECT area = monitor.rcWork;
+	int width = (std::min)(S(1320), (int)(area.right - area.left)), height = (std::min)(S(720), (int)(area.bottom - area.top));
+	int left = (std::max)((int)area.left, (std::min)((int)rect.left, (int)area.right - width));
+	int top = (std::max)((int)area.top, (std::min)((int)rect.top, (int)area.bottom - height));
+	SetWindowPos(window, nullptr, left, top, width, height, SWP_NOZORDER);
 	ui.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 	ui.showMessage = RegisterWindowMessageW(kShowMessageName);
+	ui.exitMessage = RegisterWindowMessageW(kExitMessageName);
 	if (ui.screenshots.empty())
 		UpdateTray(Availability::Free, 0, true);
 	if (!ui.screenshots.empty())
@@ -1177,6 +1592,24 @@ void RunDialog(Broker& broker, const std::wstring& screenshotFolder, bool hidden
 	ui.broker->SetDialogVisible(IsWindowVisible(window) != FALSE);
 	Refresh();
 	SetTimer(window, kRefreshTimer, 2000, nullptr);
+	// Automatic update checks: a minute after starting (not at logon's busiest moment), then daily, while the owner's
+	// reminder says so. Not in the tests.
+	if (ui.screenshots.empty() && !broker.GetOptions().test)
+	{
+		Updater::CleanUp();
+		std::thread([window]
+		{
+			Sleep(60 * 1000);
+			for (;;)
+			{
+				// Asked every hour, answered by the wall clock (the owner's reminder, a day since the last check), so a
+				// PC that slept through the day still checks when it wakes. The window starts it (one at a time).
+				if (updater.Due())
+					PostMessageW(window, kUpdateCheckDue, 0, 0);
+				Sleep(3600 * 1000);
+			}
+		}).detach();
+	}
 	if (!ui.screenshots.empty())
 		SetTimer(window, kScreenshotTimer, 8000, nullptr);
 

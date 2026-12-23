@@ -9,6 +9,10 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 add_compile_options(/W4 /utf-8 /permissive-)
 
+# The release version, from the tag in CI (-DBROKER_VERSION=1.2.0). A local build is 0.0.0: it never checks for
+# updates on its own.
+set(BROKER_VERSION "0.0.0" CACHE STRING "Release version")
+
 add_library(BrokerCore STATIC
 	src/Core/Json.cpp
 	src/Core/Format.cpp
@@ -17,6 +21,8 @@ add_library(BrokerCore STATIC
 	src/Core/Config.cpp
 	src/Core/Pattern.cpp
 	src/Core/GameMode.cpp
+	src/Core/PathList.cpp
+	src/Core/Version.cpp
 )
 
 add_library(BrokerPlatform STATIC
@@ -29,8 +35,10 @@ add_library(BrokerPlatform STATIC
 target_link_libraries(BrokerPlatform PUBLIC BrokerCore)
 
 # A Windows program (no console window when it starts with Windows), entered at wmain.
-add_executable(AgentResourceBroker WIN32 src/Broker/Main.cpp src/Broker/Broker.cpp src/Broker/Dialog.cpp src/App.rc)
-target_link_libraries(AgentResourceBroker PRIVATE BrokerPlatform shell32 ole32 psapi comctl32 windowscodecs)
+add_executable(AgentResourceBroker WIN32 src/Broker/Main.cpp src/Broker/Broker.cpp src/Broker/Dialog.cpp src/Broker/Setup.cpp
+	src/Broker/Updater.cpp src/App.rc src/App.manifest)
+target_link_libraries(AgentResourceBroker PRIVATE BrokerPlatform shell32 ole32 psapi comctl32 windowscodecs msimg32 dwmapi winhttp bcrypt)
+target_compile_definitions(AgentResourceBroker PRIVATE BROKER_VERSION="${BROKER_VERSION}")
 target_link_options(AgentResourceBroker PRIVATE /ENTRY:wmainCRTStartup)
 
 add_executable(AgentLease src/Client/Main.cpp src/App.rc)

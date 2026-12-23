@@ -135,10 +135,24 @@ struct BookView
 		int64_t		vram = 0;
 	};
 
+	// The window's resource panel: how busy the PC is, per resource, and how much of that agents use.
+	struct ResourceRow
+	{
+		enum Shade { Idle, AgentUsing, NoRoom };	// blue, orange, red
+		std::string	name;			// "RAM"
+		std::string	amount;			// "18.0 GB of 31.2 GB used"
+		std::string	agents;			// "agents 4.2 GB: myapp/main/tests", or "no agent"
+		double		used = 0;		// share of the total in use, 0..1 (agents included)
+		double		agentsUsed = 0;	// share of the total agents use, 0..1
+		bool		known = true;	// false: not measured (GPU % while nothing watches it)
+		Shade		shade = Idle;
+	};
+
 	std::string				gameLine;
 	bool					gameActive = false;
 	bool					gameManual = false;
 	Availability			availability = Availability::Free;
+	std::vector<ResourceRow>	resources;
 	std::string				machineLine;
 	std::vector<LeaseRow>	leases;
 	std::vector<WaiterRow>	queue;
@@ -283,6 +297,7 @@ private:
 	void		CheckLiveness(const MachineSample& sample);
 	void		ServeQueue();
 	Availability	JudgeAvailability();
+	std::vector<BookView::ResourceRow>	ResourceRows() const;
 	static uint32_t	AskMask(const ResourceValues& values);
 	std::optional<Refusal>	QueueAhead(const std::string& name, int rank, uint32_t asks) const;
 	static std::string		WaitingReason(const Refusal& refusal);

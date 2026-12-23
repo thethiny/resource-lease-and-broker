@@ -29,12 +29,7 @@ Config Config::Defaults(double cpuCores)
 	config.limits[kVram] = { 1, 1, { 0, 0, 0 } };
 	config.gpuStartVramUsed = 2 * kGB;
 
-	config.watchList =
-	{
-		{ "Starfall",	{ "Starfall*" },	{},	{ true, true, true, true } },
-		{ "Brawl",		{ "Brawl2*" },		{},	{ true, false, true, true } },
-		{ "Meadow",		{ "Meadow*" },		{},	{ true, false, false, false } },
-	};
+	// The watch list starts empty: the owner adds their own games in the window (saved in their config.json).
 	config.expected = { "vmmem*", "wsl*.exe", "docker*.exe", "com.docker.*", "Code.exe" };
 	config.listAbove = kGB;
 	return config;

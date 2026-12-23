@@ -22,6 +22,7 @@ constexpr double  kOverClaimFloor		= 64.0 * kMB;	// ignore over-claims smaller t
 constexpr double  kGpuNoiseVram			= 256.0 * kMB;	// below these, a task that said no GPU isn't taken as using it
 constexpr double  kGpuNoisePercent		= 5;
 constexpr double  kVramLowFloor			= 512.0 * kMB;	// less VRAM free than this: the PC itself is low
+constexpr ResourceValues kAgentShownFloor	= { 50.0 * kMB, 0.1, 1, 50.0 * kMB };	// less than this isn't "an agent using it"
 
 const char* AvailabilityText(Availability availability)
 {
@@ -1103,6 +1104,77 @@ uint32_t LeaseBook::AskMask(const ResourceValues& values)
 	return mask;
 }
 
+// Per resource for the window: the PC's total use, the agents' share and who, and a shade: red when agents can't get
+// a normal amount of it now (or the owner's game needs it), orange while an agent uses it, else blue.
+std::vector<BookView::ResourceRow> LeaseBook::ResourceRows() const
+{
+	using Row = BookView::ResourceRow;
+	std::vector<Row> rows;
+	if (last.at == 0)
+		return rows;
+	ResourceValues total = { (double)last.ramTotal, last.cpuCores, 100, (double)last.vramTotal };
+	ResourceValues used = { (double)(last.ramTotal - last.ramAvailable), cpuSmoothed, last.gpuUsed, (double)last.vramUsed };
+	ResourceValues agents{}, held{};	// what leases use; what they hold but don't use yet
+	std::array<std::vector<std::pair<double, std::string>>, kResourceCount> who;
+	for (const auto& entry : leases)
+	{
+		const Lease& lease = entry.second;
+		for (int r = 0; r < kResourceCount; r++)
+		{
+			agents[r] += lease.actual[r];
+			held[r] += std::max(0.0, lease.reserve[r] - lease.actual[r]);
+			if (lease.actual[r] > kAgentShownFloor[r])
+				who[r].push_back({ lease.actual[r], lease.name });
+		}
+	}
+	// A normal task's share of each resource: what agents can't get now makes the bar red.
+	ResourceValues normal = { config.limits[kRam].mediumFrom, 1, 0, 0 };
+	for (int r = 0; r < kResourceCount; r++)
+	{
+		Row row;
+		row.name = ResourceName(r);
+		row.known = total[r] > 0 && (r != kGpu || last.gpuDetail);
+		if (row.known)
+		{
+			row.used = std::clamp(used[r] / total[r], 0.0, 1.0);
+			row.agentsUsed = std::clamp(agents[r] / total[r], 0.0, row.used);
+		}
+		switch (r)
+		{
+		case kRam:	row.amount = FormatAmount(r, used[r]) + " of " + FormatAmount(r, total[r]) + " used"; break;
+		case kCpu:
+		{
+			char text[48];
+			snprintf(text, sizeof(text), "%.1f of %.0f cores busy", used[r], total[r]);
+			row.amount = text;
+			break;
+		}
+		case kGpu:	row.amount = row.known ? FormatAmount(r, used[r]) + " busy" : "not measured"; break;
+		default:	row.amount = total[r] > 0 ? FormatAmount(r, used[r]) + " of " + FormatAmount(r, total[r]) + " used" : "no graphics card memory reported"; break;
+		}
+		std::sort(who[r].rbegin(), who[r].rend());
+		if (who[r].empty())
+			row.agents = "no agent";
+		else
+		{
+			row.agents = "agents " + FormatAmount(r, agents[r]) + ": " + who[r][0].second;
+			if (who[r].size() > 1)
+				row.agents += " and " + std::to_string(who[r].size() - 1) + " more";
+		}
+		double free = total[r] - used[r] - held[r];
+		bool noRoom = false;
+		if (game.Active() && game.Needs()[r])
+			noRoom = true;
+		else if (r == kRam || r == kCpu)
+			noRoom = free - normal[r] < config.limits[r].keepFree[kMedium];
+		else if (total[kVram] > 0)
+			noRoom = (double)last.vramUsed + held[kVram] > (double)config.gpuStartVramUsed;	// GPU starts wait (both GPU rows)
+		row.shade = noRoom ? Row::NoRoom : !who[r].empty() ? Row::AgentUsing : Row::Idle;
+		rows.push_back(row);
+	}
+	return rows;
+}
+
 Availability LeaseBook::JudgeAvailability()
 {
 	// Not even the owner's own line holds: less RAM free than a small task must leave free, or the VRAM nearly full.
@@ -1832,6 +1904,7 @@ BookView LeaseBook::View() const
 		FormatBytes(last.vramTotal - last.vramUsed).c_str(), FormatBytes(last.vramTotal).c_str(),
 		config.simulation.enabled ? "   (simulation)" : "");
 	view.machineLine = line;
+	view.resources = ResourceRows();
 
 	std::map<uint32_t, std::string> owners;
 	for (const auto& entry : leases)

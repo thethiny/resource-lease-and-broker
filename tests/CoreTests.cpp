@@ -4,8 +4,10 @@
 #include "../src/Core/Json.h"
 #include "../src/Core/LeaseBook.h"
 #include "../src/Core/Machine.h"
+#include "../src/Core/PathList.h"
 #include "../src/Core/Pattern.h"
 #include "../src/Core/Protocol.h"
+#include "../src/Core/Version.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -81,6 +83,13 @@ struct World
 		for (uint32_t pid : { 2001u, 2002u })
 			machine.holderOfCaller[pid] = kHolderB;
 		config = Config::Defaults(16);
+		// The owner's watch list, as they'd set it up (the defaults ship none).
+		config.watchList =
+		{
+			{ "Starfall",	{ "Starfall*" },	{},	{ true, true, true, true } },
+			{ "Brawl",		{ "Brawl2*" },		{},	{ true, false, true, true } },
+			{ "Meadow",		{ "Meadow*" },		{},	{ true, false, false, false } },
+		};
 		book.SetConfig(config);
 		sample.ramTotal		= 32 * kGB;
 		sample.ramAvailable	= 20 * kGB;
@@ -229,6 +238,77 @@ static void TestFormat()
 	CHECK(FormatBytes(512 * kMB) == "512 MB");
 	CHECK(FormatCores(1) == "1 core");
 	CHECK(FormatCores(4) == "4 cores");
+}
+
+static void TestVersions()
+{
+	CHECK((ParseVersion("v1.2.3") == VersionNumber{ 1, 2, 3 }));
+	CHECK((ParseVersion("1.2") == VersionNumber{ 1, 2, 0 }));
+	CHECK((ParseVersion("10.0.11") == VersionNumber{ 10, 0, 11 }));
+	for (const char* bad : { "", "v", "1", "1.", ".1", "1..2", "1.2.3.4", "1.2.3-rc1", "1.2a", "x1.2", " 1.2", "1.2 ", "99999999.0" })
+		CHECK(!ParseVersion(bad));
+	CHECK(IsNewerVersion("v1.10.0", "1.9.9"));		// by number, not by text
+	CHECK(IsNewerVersion("2.0", "1.99.99"));
+	CHECK(!IsNewerVersion("1.2.0", "1.2.0"));
+	CHECK(!IsNewerVersion("1.1.9", "1.2.0"));
+	CHECK(!IsNewerVersion("v1.3.0-beta", "1.2.0"));	// not a plain release: never offered
+	CHECK(!IsNewerVersion("1.3.0", "garbage"));
+	CHECK(IsDevVersion("0.0.0") && IsDevVersion("") && !IsDevVersion("1.0.0") && !IsDevVersion("0.1.0"));
+
+	// A pre-release build (an rc tester) is offered the release it leads to, and never another pre-release.
+	CHECK(IsNewerVersion("1.3.0", "1.3.0-rc1"));
+	CHECK(IsNewerVersion("1.3.1", "1.3.0-rc.2"));
+	CHECK(!IsNewerVersion("1.2.9", "1.3.0-rc1"));
+	CHECK(!IsNewerVersion("1.3.0-rc2", "1.3.0-rc1"));
+	CHECK(!IsDevVersion("1.3.0-rc1") && IsDevVersion("0.0.0-rc1") && IsDevVersion("1.3.0-") && IsDevVersion("1.3.0-r c"));
+
+	const int64_t t = 1'800'000'000;
+	UpdatePrefs prefs;
+	CHECK(prefs.Due(t));
+	prefs.Checked(t);
+	CHECK(!prefs.Due(t + 3600) && !prefs.Due(t + kUpdateCheckEvery - 1) && prefs.Due(t + kUpdateCheckEvery));	// once a day
+	prefs.Checked(t + 5);			// a check that took a few seconds...
+	prefs.RemindIn(t + 5, kRemindTomorrow);	// ...and its notice reminds tomorrow: still due the next day, not the one after
+	CHECK(!prefs.Due(t + kRemindTomorrow) && prefs.Due(t + 5 + kRemindTomorrow));
+	CHECK(prefs.Due(t + 3 * kRemindTomorrow));	// a PC asleep for days checks as soon as it's asked
+	UpdatePrefs ahead;							// the clock was set years ahead for a while, then put back
+	ahead.Checked(t + 5 * 365 * kRemindTomorrow);
+	ahead.RemindIn(t + 5 * 365 * kRemindTomorrow, kRemindTomorrow);
+	CHECK(ahead.Due(t));
+	ahead.RemindIn(t, kRemindWeek);				// a real "in 7 days" still holds
+	CHECK(!ahead.Due(t + kRemindTomorrow));
+	prefs.RemindIn(t, kRemindWeek);
+	CHECK(!prefs.Due(t + kRemindTomorrow + 10) && prefs.Due(t + kRemindWeek));
+	prefs.Never();
+	CHECK(!prefs.Due(t + 10 * kRemindWeek));
+	UpdatePrefs loaded = UpdatePrefs::Load(*Json::Parse(prefs.Save().Dump()));
+	CHECK(loaded.never && loaded.remindAt == prefs.remindAt && loaded.checkedAt == prefs.checkedAt);
+	loaded.RemindIn(t + 50, kRemindTomorrow);			// a later "remind me" turns "never" off again
+	CHECK(!loaded.never && loaded.Due(t + 50 + kRemindTomorrow));
+	UpdatePrefs junk = UpdatePrefs::Load(*Json::Parse("{\"remindAt\":\"soon\",\"never\":1}"));
+	CHECK(junk.remindAt == 0 && !junk.never);
+
+	std::string a(64, 'a'), b(64, 'B'), lowB(64, 'b');
+	std::string sums = a + "  AgentResourceBroker.exe\r\n" + b + " *AgentLease.exe\n" + a + "  AgentLease.exe.old\n";
+	CHECK(Sha256SumFor(sums, "AgentResourceBroker.exe") == a);		// two spaces, CRLF
+	CHECK(Sha256SumFor(sums, "AgentLease.exe") == lowB);				// " *name" (Git Bash's sha256sum), uppercase
+	CHECK(Sha256SumFor(sums, "Other.exe").empty());
+	CHECK(Sha256SumFor(a.substr(1) + "  AgentLease.exe\n", "AgentLease.exe").empty());	// a short hash
+	CHECK(Sha256SumFor("", "AgentLease.exe").empty());
+}
+
+static void TestPathList()
+{
+	// (Forward slashes here only to keep the test readable: the helpers treat either kind the same.)
+	CHECK(WithFolder(L"C:/a;C:/b", L"C:/c") == L"C:/a;C:/b;C:/c");
+	CHECK(WithFolder(L"C:/a;C:/B/", L"c:/b") == L"C:/a;C:/B/");	// already there: unchanged
+	CHECK(WithFolder(L"", L"C:/c") == L"C:/c");
+	CHECK(WithFolder(L"C:/a;;C:/b;", L"C:/c") == L"C:/a;C:/b;C:/c");	// empty entries dropped
+	CHECK(WithoutFolder(L"C:/a;C:/b;C:/c", L"c:/B/") == L"C:/a;C:/c");
+	CHECK(WithoutFolder(L"C:/a", L"C:/x") == L"C:/a");
+	CHECK(WithoutFolder(L"C:/b", L"C:/b").empty());
+	CHECK(HasFolder(L"%USERPROFILE%/x;C:/Tools", L"c:/tools/"));
+	CHECK(!HasFolder(L"C:/Tools2", L"C:/Tools"));
 }
 
 static void TestJson()
@@ -1767,13 +1847,19 @@ static void TestSaveAndLoad()
 
 	// Settings round trip
 	Config config = Config::Defaults(16);
+	CHECK(config.watchList.empty());	// no games are built in: the owner adds theirs
 	config.watchList.push_back({ "Test", { "T*" }, { "Tx*" }, { false, true, false, false } });
 	config.simulation.enabled = true;
 	config.simulation.count = { "FakeLoad*" };
+	config.gpuStartVramUsed = 3 * kGB;
 	Config back = Config::Load(*Json::Parse(config.Save().Dump()), 16);
-	CHECK(back.watchList.size() == 4);
-	CHECK(back.watchList[3].exceptions[0] == "Tx*");
-	CHECK(back.watchList[3].needs[kCpu] && !back.watchList[3].needs[kRam]);
+	CHECK(back.watchList.size() == 1);
+	if (back.watchList.size() == 1)
+	{
+		CHECK(back.watchList[0].exceptions[0] == "Tx*");
+		CHECK(back.watchList[0].needs[kCpu] && !back.watchList[0].needs[kRam]);
+	}
+	CHECK(back.gpuStartVramUsed == 3 * kGB);
 	CHECK(back.limits[kRam].keepFree[kBig] == 8.0 * kGB);
 	CHECK(back.limits[kCpu].mediumFrom == 9);
 	CHECK(back.simulation.enabled && back.simulation.count[0] == "FakeLoad*");
@@ -1818,6 +1904,8 @@ int main()
 	_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 
 	RUN(TestFormat);
+	RUN(TestPathList);
+	RUN(TestVersions);
 	RUN(TestJson);
 	RUN(TestNamesAndPatterns);
 	RUN(TestAcquireAndExists);
