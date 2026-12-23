@@ -1,0 +1,43 @@
+cmake_minimum_required(VERSION 3.20)
+project(AgentResourceBroker LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# Static runtime: the exes run on their own, no VC++ redistributable needed.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_compile_options(/W4 /utf-8 /permissive-)
+
+add_library(BrokerCore STATIC
+	src/Core/Json.cpp
+	src/Core/Format.cpp
+	src/Core/LeaseBook.cpp
+	src/Core/Protocol.cpp
+	src/Core/Config.cpp
+	src/Core/Pattern.cpp
+	src/Core/GameMode.cpp
+)
+
+add_library(BrokerPlatform STATIC
+	src/Platform/WinSystem.cpp
+	src/Platform/Pipe.cpp
+	src/Platform/Sampler.cpp
+	src/Platform/Jobs.cpp
+	src/Platform/Docker.cpp
+)
+target_link_libraries(BrokerPlatform PUBLIC BrokerCore)
+
+add_executable(AgentResourceBroker src/Broker/Main.cpp src/Broker/Broker.cpp src/Broker/Dialog.cpp)
+target_link_libraries(AgentResourceBroker PRIVATE BrokerPlatform shell32 ole32 psapi comctl32 windowscodecs)
+
+add_executable(AgentLease src/Client/Main.cpp)
+target_link_libraries(AgentLease PRIVATE BrokerPlatform)
+
+add_executable(CoreTests tests/CoreTests.cpp)
+target_link_libraries(CoreTests PRIVATE BrokerCore)
+
+add_executable(FakeLoad tests/FakeLoad.cpp)
+
+enable_testing()
+add_test(NAME CoreTests COMMAND CoreTests)

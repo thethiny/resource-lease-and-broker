@@ -1,0 +1,37 @@
+{
+	"version": 1,
+	"limits": {
+		"ram": { "mediumFrom": 31457280, "bigFrom": 104857600, "keepFree": { "small": 52428800, "medium": 104857600, "big": 157286400 } },
+		"cpu": { "mediumFrom": 2, "bigFrom": 3, "keepFree": { "small": 0, "medium": 1, "big": 1 } },
+		"gpu": { "mediumFrom": 1, "bigFrom": 1, "keepFree": { "small": 0, "medium": 0, "big": 0 } },
+		"vram": { "mediumFrom": 1, "bigFrom": 1, "keepFree": { "small": 0, "medium": 0, "big": 20971520 } }
+	},
+	"timings": {
+		"sample": 1,
+		"workEndedGrace": 10,
+		"adoptWindow": 8,
+		"neverStartedGrace": 15,
+		"overrunOwnerNotice": 4,
+		"renewInterval": 5,
+		"gameLinger": 8,
+		"hungAfter": 10,
+		"waiterCheck": 1
+	},
+	"watchList": [
+		{ "name": "FakeGame", "patterns": [ "FakeGame*" ], "exceptions": [ "FakeGame-helper*" ], "needs": [ "ram", "gpu", "vram" ] }
+	],
+	"expected": [ "vmmem*" ],
+	"listAbove": 20971520,
+	"overClaimMargin": 0.25,
+	"familyMaxLeases": 2,
+	"familyMaxBig": 1,
+	"simulation": {
+		"enabled": true,
+		"ramTotal": 471859200,
+		"cpuCores": 4,
+		"vramTotal": 104857600,
+		"vramUsed": 0,
+		"gpuUsed": 0,
+		"count": [ "FakeLoad*", "FakeGame*" ]
+	}
+}
