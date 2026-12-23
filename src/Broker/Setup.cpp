@@ -244,6 +244,9 @@ namespace
 		std::wstring cwd = SystemFolder();
 		STARTUPINFOW startup{ sizeof(startup) };
 		PROCESS_INFORMATION process{};
+		// The owner just chose Install here: the installed broker may take the foreground (Windows would otherwise
+		// open it behind whatever is in front, as the owner saw).
+		AllowSetForegroundWindow(ASFW_ANY);
 		if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, cwd.c_str(), &startup, &process))
 		{
 			CloseHandle(process.hThread);
