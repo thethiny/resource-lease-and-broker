@@ -566,7 +566,7 @@ scenario_dialog()	# step 6: the window, filled, saved as PNGs (8 s after start, 
 	wait "$BROKER"
 	BROKER=""
 	local count=$(ls "$RUN/shots"/*.png 2> /dev/null | wc -l)
-	[ "$count" = 6 ] && pass "the dialog saved all 6 pages" || fail "dialog pages saved: $count"
+	[ "$count" = 7 ] && pass "the dialog saved all 7 pages" || fail "dialog pages saved: $count"
 	local saved=$(cat "$RUN/config.json")
 	expect "a process added to the watch list from the dialog is saved" "$saved" '"patterns":["fakeload*"]'
 	expect "a limit changed in the dialog is saved" "$saved" '"cpu":{"mediumFrom":2.5'

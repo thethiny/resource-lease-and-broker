@@ -67,6 +67,7 @@ struct Config
 	int							familyMaxLeases = 2;
 	int							familyMaxBig = 1;
 	int64_t						gpuStartVramUsed = 0;	// a GPU task starts only while at most this much VRAM is in use
+	bool						closeExits = false;		// the window's X: exits the broker (else: keeps it in the tray)
 	Simulation					simulation;
 
 	static Config	Defaults(double cpuCores);

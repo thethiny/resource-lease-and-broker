@@ -107,6 +107,7 @@ Json Config::Save() const
 	json.Set("familyMaxLeases", familyMaxLeases);
 	json.Set("familyMaxBig", familyMaxBig);
 	json.Set("gpuStartVramUsed", gpuStartVramUsed);
+	json.Set("closeExits", closeExits);
 
 	if (simulation.enabled)
 	{
@@ -177,6 +178,7 @@ Config Config::Load(const Json& json, double cpuCores)
 	config.familyMaxLeases	= (int)json["familyMaxLeases"].AsInt(config.familyMaxLeases);
 	config.familyMaxBig		= (int)json["familyMaxBig"].AsInt(config.familyMaxBig);
 	config.gpuStartVramUsed	= json["gpuStartVramUsed"].AsInt(config.gpuStartVramUsed);
+	config.closeExits		= json["closeExits"].AsBool(config.closeExits);
 
 	const Json& sim = json["simulation"];
 	if (sim["enabled"].AsBool())

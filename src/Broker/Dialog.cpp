@@ -37,10 +37,13 @@ namespace
 		kLimitFirst = 600, kFamilyLeases = 700, kFamilyBig, kExpected, kLimitsSave, kLimitsHint,
 		kLog = 800,
 		kLimitColumnLabel = 900, kLimitRowLabel = 950,
+		kCloseLabel = 2000, kCloseTray, kCloseExit, kStartupLabel, kStartup, kInstallHere, kAboutLabel, kAboutText,
+		kRepoLink, kCheckUpdates,
 	};
 
-	enum Page { kPageLeases, kPageNotices, kPageWatch, kPageProcesses, kPageLimits, kPageLog, kPageCount };
-	const wchar_t* const kPageNames[kPageCount] = { L"Leases", L"Notices", L"Watch list", L"Processes", L"Limits", L"Log" };
+	enum Page { kPageLeases, kPageNotices, kPageWatch, kPageProcesses, kPageLimits, kPageLog, kPageSettings, kPageCount };
+	const wchar_t* const kPageNames[kPageCount] = { L"Leases", L"Notices", L"Watch list", L"Processes", L"Limits", L"Log", L"Settings" };
+	const wchar_t* const kRepoUrl = L"https://github.com/thethiny/resource-lease-and-broker";
 
 	constexpr UINT_PTR kRefreshTimer = 1;
 	constexpr UINT_PTR kScreenshotTimer = 2;
@@ -413,7 +416,7 @@ namespace
 			return;
 		if (!add && !ui.trayShown && GetTickCount64() < ui.trayRetryAt)
 			return;
-		static const int kIcons[] = { kAppIcon, kIconInUse, kIconFull, kIconLow };
+		static const int kIcons[] = { kIconFree, kIconInUse, kIconFull, kIconLow };
 		NOTIFYICONDATAW data{ sizeof(data) };
 		data.hWnd = ui.window;
 		data.uID = kTrayId;
@@ -629,13 +632,106 @@ namespace
 		delete problem;
 	}
 
+	// Settings page and action buttons
+
+	// Every action button is greyed out unless it can act now: on a selected row, and on that row's state (Suspend
+	// only for a running lease, Resume only for a suspended one).
+	void UpdateActionButtons()
+	{
+		auto enable = [](HWND page, int id, bool on) { EnableWindow(GetDlgItem(page, id), on ? TRUE : FALSE); };
+		int64_t lease = SelectedKey(ui.leases);
+		const BookView::LeaseRow* row = nullptr;
+		for (const auto& candidate : ui.view.leases)
+			if (candidate.id == lease)
+				row = &candidate;
+		HWND leases = ui.pages[kPageLeases];
+		enable(leases, kRelease, row != nullptr);
+		enable(leases, kEnd, row != nullptr);
+		enable(leases, kSuspend, row != nullptr && !row->suspended);
+		enable(leases, kResume, row != nullptr && row->suspended);
+		bool ticket = SelectedKey(ui.queue) >= 0;
+		enable(leases, kLetThrough, ticket);
+		enable(leases, kDrop, ticket);
+		enable(ui.pages[kPageNotices], kDismiss, SelectedKey(ui.notices) >= 0);
+		enable(ui.pages[kPageNotices], kDismissAll, !ui.view.notices.empty());
+		bool process = ListView_GetNextItem(ui.processes, -1, LVNI_SELECTED) >= 0;
+		enable(ui.pages[kPageProcesses], kAddToWatch, process);
+		enable(ui.pages[kPageProcesses], kMarkExpected, process);
+		bool entry = SelectedKey(ui.watch) >= 0;
+		enable(ui.pages[kPageWatch], kWatchSave, entry);
+		enable(ui.pages[kPageWatch], kWatchRemove, entry);
+	}
+
+	// The Settings page as things are now. A portable copy can't start with Windows (it would start from wherever the
+	// file happens to be): greyed out, with Install beside it.
+	void FillSettings()
+	{
+		HWND page = ui.pages[kPageSettings];
+		bool installed = IsInstalledCopy();
+		CheckRadioButton(page, kCloseTray, kCloseExit, ui.view.config.closeExits ? kCloseExit : kCloseTray);
+		HWND startup = GetDlgItem(page, kStartup);
+		SetWindowTextW(startup, installed ? L"Start with Windows" : L"Start with Windows (install the broker first)");
+		EnableWindow(startup, installed);
+		SendMessageW(startup, BM_SETCHECK, installed && StartsWithWindows() ? BST_CHECKED : BST_UNCHECKED, 0);
+		EnableWindow(GetDlgItem(page, kInstallHere), !installed);
+		SetWindowTextW(GetDlgItem(page, kInstallHere), installed ? L"Installed" : L"Install...");
+	}
+
+	// "Install..." on a portable copy: the same question as a first start; the install itself runs as a copy of this
+	// program, which asks this broker to exit (it couldn't wait for its own exit) and starts the installed one.
+	void InstallFromSettings()
+	{
+		bool startWithWindows = DefaultStartWithWindows();
+		ui.modal++;
+		StartChoice choice = AskInstallOrPortable(startWithWindows);
+		ui.modal--;
+		if (ui.exiting || choice != StartChoice::Install)
+			return;
+		wchar_t exe[MAX_PATH * 2] = {};
+		GetModuleFileNameW(nullptr, exe, MAX_PATH * 2);
+		std::wstring command = L"\"" + std::wstring(exe) + L"\" --install --update " + (startWithWindows ? L"--startup" : L"--no-startup");
+		STARTUPINFOW startup{ sizeof(startup) };
+		PROCESS_INFORMATION process{};
+		AllowSetForegroundWindow(ASFW_ANY);	// the installed broker it starts may come to the front
+		if (!CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process))
+		{
+			Ask(L"The installer couldn't be started.", MB_OK | MB_ICONWARNING);
+			return;
+		}
+		CloseHandle(process.hThread);
+		CloseHandle(process.hProcess);
+	}
+
+	// The window's X: hidden to the tray, saying so (or the broker exits, when the owner chose that in Settings).
+	void CloseWindow()
+	{
+		if (ui.view.config.closeExits)
+		{
+			StopBroker();
+			return;
+		}
+		ShowWindow(ui.window, SW_HIDE);
+		ui.broker->SetDialogVisible(false);
+		NOTIFYICONDATAW data{ sizeof(data) };
+		data.hWnd = ui.window;
+		data.uID = kTrayId;
+		data.uFlags = NIF_INFO;
+		data.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+		wcsncpy_s(data.szInfoTitle, L"Still running in the tray", _TRUNCATE);
+		wcsncpy_s(data.szInfo, L"The broker keeps working here. To make the X exit instead, open Settings.", _TRUNCATE);
+		Shell_NotifyIconW(NIM_MODIFY, &data);
+	}
+
 	void TrayMenu(POINT at)
 	{
 		if (BusyWithABox())
 			return;
 		HMENU menu = CreatePopupMenu();
 		AppendMenuW(menu, MF_STRING, kTrayOpen, L"Open");
-		AppendMenuW(menu, MF_STRING | (StartsWithWindows() ? MF_CHECKED : 0), kTrayAutostart, L"Start with Windows");
+		if (IsInstalledCopy())
+			AppendMenuW(menu, MF_STRING | (StartsWithWindows() ? MF_CHECKED : 0), kTrayAutostart, L"Start with Windows");
+		else	// (a portable copy: greyed out, with why)
+			AppendMenuW(menu, MF_STRING | MF_GRAYED, kTrayAutostart, L"Start with Windows (install first)");
 		AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 		auto release = updater.Available();
 		if (release)
@@ -760,6 +856,9 @@ namespace
 		for (auto it = view.log.rbegin(); it != view.log.rend(); ++it)
 			SendMessageW(ui.log, LB_ADDSTRING, 0, (LPARAM)W(*it).c_str());
 		SendMessageW(ui.log, WM_SETREDRAW, TRUE, 0);
+		UpdateActionButtons();	// (a lease released or suspended since: its buttons follow)
+		if (ui.page == kPageSettings)
+			FillSettings();
 	}
 
 	// Layout
@@ -863,6 +962,30 @@ namespace
 		case kPageLog:
 			Place(ui.log, pad, pad, width - 2 * pad, height - 2 * pad);
 			break;
+		case kPageSettings:
+		{
+			int y = pad, wide = std::min(S(560), width - 2 * pad);
+			Place(GetDlgItem(parent, kCloseLabel), pad, y, wide, line);
+			y += line + S(2);
+			Place(GetDlgItem(parent, kCloseTray), pad + S(12), y, wide, line);
+			y += line;
+			Place(GetDlgItem(parent, kCloseExit), pad + S(12), y, wide, line);
+			y += line + S(14);
+			Place(GetDlgItem(parent, kStartupLabel), pad, y, wide, line);
+			y += line + S(2);
+			Place(GetDlgItem(parent, kStartup), pad + S(12), y, wide, line);
+			y += line + S(4);
+			Place(GetDlgItem(parent, kInstallHere), pad + S(12), y, S(200), button);
+			y += button + S(14);
+			Place(GetDlgItem(parent, kAboutLabel), pad, y, wide, line);
+			y += line + S(2);
+			Place(GetDlgItem(parent, kAboutText), pad + S(12), y, wide, S(40));
+			y += S(44);
+			Place(GetDlgItem(parent, kRepoLink), pad + S(12), y, wide, line);
+			y += line + S(4);
+			Place(GetDlgItem(parent, kCheckUpdates), pad + S(12), y, S(200), button);
+			break;
+		}
 		}
 	}
 
@@ -894,6 +1017,8 @@ namespace
 		TabCtrl_SetCurSel(ui.tabs, page);
 		for (int p = 0; p < kPageCount; p++)
 			ShowWindow(ui.pages[p], p == page ? SW_SHOW : SW_HIDE);
+		if (page == kPageSettings)
+			FillSettings();
 	}
 
 	// Screenshots (test only)
@@ -993,6 +1118,32 @@ namespace
 		case kGameButton:
 			ui.broker->OwnerSetGame(!view.gameManual);
 			break;
+		case kCloseTray:
+		case kCloseExit:
+		{
+			if (code != BN_CLICKED)
+				return;
+			Config config = view.config;
+			config.closeExits = id == kCloseExit;
+			if (config.closeExits != view.config.closeExits)
+				ApplyConfig(config);
+			return;
+		}
+		case kStartup:
+			if (code != BN_CLICKED)
+				return;
+			if (!SetStartWithWindows(SendMessageW(GetDlgItem(ui.pages[kPageSettings], kStartup), BM_GETCHECK, 0, 0) == BST_CHECKED))
+				Ask(L"Couldn't change \"Start with Windows\".", MB_OK | MB_ICONWARNING);
+			FillSettings();
+			return;
+		case kInstallHere:
+			if (code == BN_CLICKED)
+				InstallFromSettings();
+			return;
+		case kCheckUpdates:
+			if (code == BN_CLICKED)
+				CheckForUpdates(true);
+			return;
 		case kRelease:
 		case kSuspend:
 		case kResume:
@@ -1130,8 +1281,24 @@ namespace
 			return SendMessageW(GetParent(window), message, wParam, lParam);
 		if (message == WM_CTLCOLORSTATIC)
 		{
+			// Labels draw on whatever is behind them (the tab control's themed body): a solid brush left white strips
+			// around them on a page with few controls, like Settings
 			SetBkMode((HDC)wParam, TRANSPARENT);
-			return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+			return (LRESULT)GetStockObject(HOLLOW_BRUSH);
+		}
+		// The page's background is the tab control's body behind it, drawn by the tab control itself: themed
+		// check boxes and radio buttons ask their parent for it (left to the default, they got the main window's
+		// darker grey and stood on strips)
+		if ((message == WM_ERASEBKGND || message == WM_PRINTCLIENT) && ui.tabs)
+		{
+			HDC dc = (HDC)wParam;
+			POINT origin{ 0, 0 };
+			MapWindowPoints(window, ui.tabs, &origin, 1);
+			POINT old;
+			OffsetViewportOrgEx(dc, -origin.x, -origin.y, &old);
+			SendMessageW(ui.tabs, WM_PRINTCLIENT, (WPARAM)dc, PRF_CLIENT);
+			SetViewportOrgEx(dc, old.x, old.y, nullptr);
+			return 1;
 		}
 		return DefWindowProcW(window, message, wParam, lParam);
 	}
@@ -1165,7 +1332,7 @@ namespace
 	void PaintPanel(HDC dc, RECT area)
 	{
 		static const COLORREF kShade[] = { RGB(0x25, 0x63, 0xEB), RGB(0xF5, 0x9E, 0x0B), RGB(0xDC, 0x26, 0x26) };
-		static const int kIcons[] = { kAppIcon, kIconInUse, kIconFull, kIconLow };
+		static const int kIcons[] = { kIconFree, kIconInUse, kIconFull, kIconLow };
 		const COLORREF ink = RGB(0x11, 0x18, 0x27), muted = RGB(0x6B, 0x72, 0x80), track = RGB(0xEC, 0xEE, 0xF2);
 
 		HBRUSH background = CreateSolidBrush(RGB(0xFA, 0xFB, 0xFC));
@@ -1344,6 +1511,21 @@ namespace
 		ui.expected = Edit(page, kExpected);
 		Button(L"Save limits", page, kLimitsSave);
 
+		page = ui.pages[kPageSettings];
+		Label(L"When I close the window:", page, kCloseLabel);
+		Button(L"Keep the broker running in the tray", page, kCloseTray, BS_AUTORADIOBUTTON | WS_GROUP);
+		Button(L"Exit the broker", page, kCloseExit, BS_AUTORADIOBUTTON);
+		Label(L"Starting:", page, kStartupLabel);
+		Button(L"Start with Windows", page, kStartup, BS_AUTOCHECKBOX);
+		Button(L"Install...", page, kInstallHere);
+		Label(L"About:", page, kAboutLabel);
+		std::wstring about = L"Agent Resource Broker " + W(Updater::CurrentVersion()) + L". It leases RAM, CPU, GPU and VRAM to AI "
+			L"agents, so their work never takes the PC from you or crashes it. Mozilla Public License 2.0.";
+		Label(about.c_str(), page, kAboutText);
+		std::wstring link = std::wstring(L"<a href=\"") + kRepoUrl + L"\">github.com/thethiny/resource-lease-and-broker</a>";
+		Make(WC_LINK, link.c_str(), WS_TABSTOP, page, kRepoLink);
+		Button(L"Check for updates", page, kCheckUpdates);
+
 		page = ui.pages[kPageLog];
 		ui.log = Make(WC_LISTBOXW, L"", WS_VSCROLL | WS_BORDER | LBS_NOINTEGRALHEIGHT | LBS_NOSEL, page, kLog);
 	}
@@ -1442,6 +1624,10 @@ namespace
 		case WM_NOTIFY:
 		{
 			auto* header = (NMHDR*)lParam;
+			if (header->code == LVN_ITEMCHANGED)
+				UpdateActionButtons();
+			if (header->idFrom == kRepoLink && (header->code == NM_CLICK || header->code == NM_RETURN))
+				ShellExecuteW(nullptr, L"open", kRepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
 			if (header->idFrom == kTabs && header->code == TCN_SELCHANGE)
 				ShowPage(TabCtrl_GetCurSel(ui.tabs));
 			else if (header->idFrom == kWatch && header->code == LVN_ITEMCHANGED)
@@ -1460,14 +1646,10 @@ namespace
 			return 0;
 		}
 		case WM_CLOSE:
-			// The broker keeps running in the tray; its menu stops it.
 			if (!ui.screenshots.empty())
 				DestroyWindow(window);
 			else
-			{
-				ShowWindow(window, SW_HIDE);
-				ui.broker->SetDialogVisible(false);
-			}
+				CloseWindow();
 			return 0;
 		case kTrayMessage:
 			switch (LOWORD(lParam))
@@ -1538,7 +1720,7 @@ void RunDialog(Broker& broker, const std::wstring& screenshotFolder, bool hidden
 {
 	SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 	CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-	INITCOMMONCONTROLSEX controls{ sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_STANDARD_CLASSES };
+	INITCOMMONCONTROLSEX controls{ sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_STANDARD_CLASSES | ICC_LINK_CLASS };
 	InitCommonControlsEx(&controls);
 	ui.broker = &broker;
 	ui.screenshots = screenshotFolder;
@@ -1588,7 +1770,10 @@ void RunDialog(Broker& broker, const std::wstring& screenshotFolder, bool hidden
 	if (!ui.screenshots.empty())
 		ShowWindow(window, SW_SHOWNOACTIVATE);
 	else if (!hidden)
+	{
 		ShowWindow(window, SW_SHOW);
+		SetForegroundWindow(window);	// (started by an installer: it allowed this, so the window comes to the front)
+	}
 	ui.broker->SetDialogVisible(IsWindowVisible(window) != FALSE);
 	Refresh();
 	SetTimer(window, kRefreshTimer, 2000, nullptr);

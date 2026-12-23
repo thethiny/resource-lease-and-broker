@@ -67,11 +67,12 @@ The folded cube with a badge says how free your PC is:
 | ⚠ red | Not free for agents nor you: the PC itself is low on memory. |
 
 Hover it to see the state, how busy RAM, CPU, GPU and VRAM are (a `*` where an agent uses them), and how much the
-broker itself uses (when it fits: Windows shows tooltips of up to 127 characters). Click it to open the window. Right-click: **Open**, **Start with Windows**, **Update to …** (when one is out), **Check for updates**,
+broker itself uses (when it fits: Windows shows tooltips of up to 127 characters). Click it to open the window. Right-click: **Open**, **Start with Windows** (installed copy only; greyed out on a portable one), **Update to …** (when one is out), **Check for updates**,
 **Uninstall...** (installed copy; greyed out while an update downloads), **Exit**.
 
-Closing the window keeps the broker running in the tray. **Exit** stops it: agents can't get leases until it runs
-again, and their leases are kept and picked up when it starts.
+Closing the window keeps the broker running in the tray, and a notice from the tray says so (Settings can make the
+X exit instead). **Exit** stops it: agents can't get leases until it runs again, and their leases are kept and picked
+up when it starts.
 
 ## The window
 
@@ -82,7 +83,8 @@ The panel on the right shows each resource as a bar of the PC's total use. The l
 the line under it says which agent. A bar is blue while no agent uses that resource, orange while one does, and red
 when agents can't get any more of it. At the bottom: how much RAM and CPU the broker itself uses.
 
-The tabs:
+The tabs (a button is greyed out until it can act: pick a row first; Suspend only for a running lease, Resume only
+for a suspended one):
 
 - **Leases**: every lease and the queue. Buttons:
   - **Release**: ends a lease.
@@ -98,6 +100,9 @@ The tabs:
 - **Limits**: what counts as small, medium and big, how much must stay free at each, the families' limits, and
   programs you expect (Docker, WSL, VS Code) so they show as known rather than as a surprise.
 - **Log**: what the broker decided and why.
+- **Settings**: what the window's X does (keep running in the tray, or exit), Start with Windows (a portable copy
+  can't start with Windows: it would start from wherever the file happens to be; **Install...** is right there),
+  the version and licence, the link to the repository, and **Check for updates**.
 
 ## Game mode and the watch list
 

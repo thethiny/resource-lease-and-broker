@@ -1852,6 +1852,8 @@ static void TestSaveAndLoad()
 	config.simulation.enabled = true;
 	config.simulation.count = { "FakeLoad*" };
 	config.gpuStartVramUsed = 3 * kGB;
+	CHECK(!config.closeExits);			// the X keeps the broker in the tray unless the owner says otherwise
+	config.closeExits = true;
 	Config back = Config::Load(*Json::Parse(config.Save().Dump()), 16);
 	CHECK(back.watchList.size() == 1);
 	if (back.watchList.size() == 1)
@@ -1859,7 +1861,7 @@ static void TestSaveAndLoad()
 		CHECK(back.watchList[0].exceptions[0] == "Tx*");
 		CHECK(back.watchList[0].needs[kCpu] && !back.watchList[0].needs[kRam]);
 	}
-	CHECK(back.gpuStartVramUsed == 3 * kGB);
+	CHECK(back.gpuStartVramUsed == 3 * kGB && back.closeExits);
 	CHECK(back.limits[kRam].keepFree[kBig] == 8.0 * kGB);
 	CHECK(back.limits[kCpu].mediumFrom == 9);
 	CHECK(back.simulation.enabled && back.simulation.count[0] == "FakeLoad*");
