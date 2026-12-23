@@ -1,0 +1,4 @@
+#include "../Resources.h"
+
+// AgentLease's own icon: the folded cube with an agent (assets/icon-agent.svg).
+kAppIcon	ICON	"../../assets/icon-agent.ico"

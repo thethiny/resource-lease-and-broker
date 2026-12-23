@@ -1,7 +1,8 @@
 #include "Resources.h"
 
-// The folded cube (assets/icon*.svg, packed at 16 to 256 px). Windows shows the first icon as the exe's.
-kAppIcon	ICON	"../assets/icon-free.ico"
+// The folded cube (assets/icon*.svg, packed at 16 to 256 px). Windows shows the first icon as the exe's: the lock.
+kAppIcon	ICON	"../assets/icon-broker.ico"
 kIconInUse	ICON	"../assets/icon-inuse.ico"
 kIconFull	ICON	"../assets/icon-full.ico"
 kIconLow	ICON	"../assets/icon-low.ico"
+kIconFree	ICON	"../assets/icon-free.ico"

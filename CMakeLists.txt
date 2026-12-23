@@ -9,9 +9,9 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 add_compile_options(/W4 /utf-8 /permissive-)
 
-# The release version, from the tag in CI (-DBROKER_VERSION=1.2.0). A local build is 0.0.0: it never checks for
-# updates on its own.
-set(BROKER_VERSION "0.0.0" CACHE STRING "Release version")
+# The release version: this one for a local build, the tag's in CI (-DBROKER_VERSION=1.2.0; a CI build that isn't a
+# tag is 0.0.0, which never checks for updates on its own). Raise it with each version commit.
+set(BROKER_VERSION "1.1.0" CACHE STRING "Release version")
 
 add_library(BrokerCore STATIC
 	src/Core/Json.cpp
@@ -41,7 +41,7 @@ target_link_libraries(AgentResourceBroker PRIVATE BrokerPlatform shell32 ole32 p
 target_compile_definitions(AgentResourceBroker PRIVATE BROKER_VERSION="${BROKER_VERSION}")
 target_link_options(AgentResourceBroker PRIVATE /ENTRY:wmainCRTStartup)
 
-add_executable(AgentLease src/Client/Main.cpp src/App.rc)
+add_executable(AgentLease src/Client/Main.cpp src/Client/Client.rc)
 target_link_libraries(AgentLease PRIVATE BrokerPlatform)
 
 add_executable(CoreTests tests/CoreTests.cpp)
