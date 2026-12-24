@@ -52,7 +52,7 @@ codex plugin marketplace add thethiny/resource-lease-and-broker
 then open `/plugins` in Codex and install **Resource Broker**.
 
 The skill installs the broker from the latest GitHub release (`AgentResourceBroker-windows-x64.zip`), which the
-build workflow publishes when a `v*` tag is pushed.
+release workflow publishes when a new version reaches master.
 
 ## Build
 
@@ -63,8 +63,9 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 ```
 
-The programs land in `build/Release`. GitHub Actions builds the same way on every push, runs the core tests, and
-keeps the two programs as a download (`.github/workflows/build.yml`).
+The programs land in `build/Release`. GitHub Actions builds the same way only when a push to master raises
+`BROKER_VERSION` in `CMakeLists.txt` to a version with no release yet: it runs the core tests and publishes release
+`v<version>` (`.github/workflows/build.yml`).
 
 ## Tests
 

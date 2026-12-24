@@ -9,8 +9,8 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 add_compile_options(/W4 /utf-8 /permissive-)
 
-# The release version: this one for a local build, the tag's in CI (-DBROKER_VERSION=1.2.0; a CI build that isn't a
-# tag is 0.0.0, which never checks for updates on its own). Raise it with each version commit.
+# The release version. Raise it with each version commit: pushing a version that has no GitHub release yet builds
+# and publishes it (.github/workflows/build.yml). Keep the line's form: the workflow reads it.
 set(BROKER_VERSION "1.1.0" CACHE STRING "Release version")
 
 add_library(BrokerCore STATIC

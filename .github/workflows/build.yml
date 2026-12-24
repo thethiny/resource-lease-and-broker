@@ -1,28 +1,50 @@
-# Builds both programs on Windows, runs the core tests, and keeps the programs as a download.
+# Releases a version once: when a push to master carries a BROKER_VERSION (CMakeLists.txt) that has no GitHub release
+# yet, this builds both programs on Windows, runs the core tests, and publishes release v<version>:
+# AgentResourceBroker-windows-x64.zip (the skill's install script downloads that exact name from releases/latest), both
+# programs on their own and SHA256SUMS.txt (the broker's updater downloads those and checks them against it).
+# Any other push, and pull requests, build nothing.
 # The integration suite isn't run here: its checks have timings of seconds, which a shared CI runner can't promise.
-# A pushed tag v* also publishes a GitHub release: AgentResourceBroker-windows-x64.zip (the skill's install script
-# downloads that exact name from releases/latest), both programs on their own and SHA256SUMS.txt (the broker's
-# updater downloads those and checks them against it). The tag's version is built in; other builds are 0.0.0.
-name: Build
+name: Release
 
 on:
   push:
-  pull_request:
+    branches: [master]
+    paths: [CMakeLists.txt]
   workflow_dispatch:
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      new: ${{ steps.version.outputs.new }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version & release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -nE 's/^set\(BROKER_VERSION "([^"]+)".*/\1/p' CMakeLists.txt)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "BROKER_VERSION must be x.y.z, got '$version'"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v$version is already released: nothing to build"
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: check
+    if: needs.check.outputs.new == 'true'
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
 
-      - name: Version
-        shell: bash
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then echo "BROKER_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"; else echo "BROKER_VERSION=0.0.0" >> "$GITHUB_ENV"; fi
-
       - name: Configure
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBROKER_VERSION="$env:BROKER_VERSION"
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBROKER_VERSION="${{ needs.check.outputs.version }}"
 
       - name: Build
         run: cmake --build build --config Release --parallel
@@ -42,8 +64,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [check, build]
     runs-on: windows-2022
     permissions:
       contents: write
@@ -62,14 +83,12 @@ jobs:
           (cd package && 7z a -tzip ../AgentResourceBroker-windows-x64.zip .)
           sha256sum AgentResourceBroker.exe AgentLease.exe AgentResourceBroker-windows-x64.zip > SHA256SUMS.txt
 
+      # Makes tag v<version> on the pushed commit. A plain x.y.z becomes the latest release that brokers update to.
       - name: Publish the release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        # Only a plain version (v1.2 / v1.2.3) becomes the latest release that brokers update to; any other tag
-        # (v1.3.0-rc1) is published as a pre-release, which GitHub's releases/latest leaves out.
+          VERSION: ${{ needs.check.outputs.version }}
         run: |
-          kind=""
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || kind="--prerelease"
-          gh release create "$GITHUB_REF_NAME" AgentResourceBroker-windows-x64.zip AgentResourceBroker.exe AgentLease.exe SHA256SUMS.txt \
-            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes $kind
+          gh release create "v$VERSION" AgentResourceBroker-windows-x64.zip AgentResourceBroker.exe AgentLease.exe SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes
