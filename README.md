@@ -1,5 +1,17 @@
 # Agent Resource Broker
 
+[![Downloads](https://img.shields.io/github/downloads/thethiny/resource-lease-and-broker/total)](https://github.com/thethiny/resource-lease-and-broker/releases)
+[![Latest release](https://img.shields.io/github/v/release/thethiny/resource-lease-and-broker)](https://github.com/thethiny/resource-lease-and-broker/releases/latest)
+
+## Download
+
+Each [release](https://github.com/thethiny/resource-lease-and-broker/releases/latest) has:
+
+- `AgentResourceBroker-windows-x64.zip`: **for downloading by hand.** Unzip it and run `AgentResourceBroker.exe`.
+- `AgentResourceBroker.exe` and `AgentLease.exe`: **for automation pipelines** (the broker's own updater, scripts).
+  Fetch them directly, no unzipping.
+- `SHA256SUMS.txt`: the SHA-256 of every file above, to check a download.
+
 A resource broker for one shared Windows PC, used by both its owner and the AI coding agents working on it. Before
 heavy work (a build, a test suite, a Docker stack, anything on the GPU) an agent asks the broker for a **lease** on
 RAM, CPU, GPU and VRAM. The broker grants it only if the PC can take it, so agents stop piling work onto a machine
